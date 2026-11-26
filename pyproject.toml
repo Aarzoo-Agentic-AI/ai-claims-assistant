@@ -1,0 +1,15 @@
+[project]
+name = "ai-claims-assistant"
+version = "0.1.0"
+description = "POC: human-in-the-loop AI agent for healthcare claims review"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.uv.workspace]
+members = [
+    "services/claims-api",
+    "services/customer-api",
+    "services/policy-rag",
+    "orchestrator",
+    "shared/guardrails",
+]

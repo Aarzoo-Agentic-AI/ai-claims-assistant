@@ -1,0 +1,43 @@
+version = 1
+revision = 3
+requires-python = ">=3.11"
+
+[manifest]
+members = [
+    "ai-claims-assistant",
+    "claims-api",
+    "customer-api",
+    "guardrails",
+    "orchestrator",
+    "policy-rag",
+]
+
+[[package]]
+name = "ai-claims-assistant"
+version = "0.1.0"
+source = { virtual = "." }
+
+[[package]]
+name = "claims-api"
+version = "0.1.0"
+source = { virtual = "services/claims-api" }
+
+[[package]]
+name = "customer-api"
+version = "0.1.0"
+source = { virtual = "services/customer-api" }
+
+[[package]]
+name = "guardrails"
+version = "0.1.0"
+source = { virtual = "shared/guardrails" }
+
+[[package]]
+name = "orchestrator"
+version = "0.1.0"
+source = { virtual = "orchestrator" }
+
+[[package]]
+name = "policy-rag"
+version = "0.1.0"
+source = { virtual = "services/policy-rag" }
