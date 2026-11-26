@@ -15,7 +15,9 @@ An AI agent that helps claims adjusters review healthcare claims. It gathers cla
 | `services/policy-rag` | Policy RAG over ChromaDB (:8003) |
 | `orchestrator` | LangGraph agent and gateway API (:8000) |
 | `workbench` | Next.js adjuster UI (:3000) |
-| `shared/guardrails` | PHI tokenization, injection filter, RBAC, audit |
+| `shared/sanitization` | PII/PHI detection and redaction |
+| `shared/tokenization` | Token vault for identifiers |
+| `shared/guardrails` | Prompt-injection filter, RBAC, audit |
 | `data` | Synthetic seed data; generated stores in `data/local` |
 | `evals` | Golden dataset and LangSmith evaluators |
 | `docs` | Architecture, compliance, model card |
@@ -25,6 +27,7 @@ An AI agent that helps claims adjusters review healthcare claims. It gathers cla
 ```powershell
 uv sync
 copy .env.example .env   # then fill in your keys
+uv run pytest            # run tests
 ```
 
 More steps are added as the POC is built. See [PLAN.md](PLAN.md).

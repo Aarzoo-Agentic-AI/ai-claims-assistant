@@ -3,7 +3,13 @@ name = "ai-claims-assistant"
 version = "0.1.0"
 description = "POC: human-in-the-loop AI agent for healthcare claims review"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "sanitization",
+    "tokenization",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
 
 [tool.uv.workspace]
 members = [
@@ -12,4 +18,14 @@ members = [
     "services/policy-rag",
     "orchestrator",
     "shared/guardrails",
+    "shared/sanitization",
+    "shared/tokenization",
 ]
+
+[tool.uv.sources]
+sanitization = { workspace = true }
+tokenization = { workspace = true }
+
+[tool.pytest.ini_options]
+testpaths = ["shared"]
+addopts = "--import-mode=importlib"

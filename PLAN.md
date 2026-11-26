@@ -51,7 +51,9 @@ ai-claims-assistant/
 ├─ orchestrator/         # LangGraph agent, tools, HITL, gateway API     FastAPI :8000
 ├─ workbench/            # Next.js adjuster UI                           :3000
 ├─ shared/
-│  └─ guardrails/        # PHI tokenization/detection, injection filter, RBAC, audit
+│  ├─ sanitization/      # PII/PHI detection + redaction (pattern-based POC)
+│  ├─ tokenization/      # Token vault: deterministic, encrypted, audited detokenize
+│  └─ guardrails/        # Prompt-injection filter, RBAC, audit log
 ├─ data/
 │  ├─ seed/              # synthetic members/claims JSON, policy docs (Markdown)
 │  └─ local/             # generated SQLite DBs + Chroma store (gitignored)
@@ -69,7 +71,7 @@ Workbench ──► Orchestrator (:8000) ──► LangGraph agent ──► too
                                           │                      ├─► customer-api (:8002)
                                           │                      └─► policy-rag (:8003)
                                           ▼
-                                  guardrails (shared) ──► Groq / LangSmith (tokenized only)
+                    sanitization + tokenization (shared) ──► Groq / LangSmith (tokenized only)
                                           ▼
                                   human_review (interrupt) ──► Adjuster decision ──► audit log
 ```
@@ -138,7 +140,7 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
   POLICY_RAG_URL=http://localhost:8003
   TOKEN_VAULT_KEY=
   ```
-- [ ] Root `pyproject.toml` using a `uv` workspace (members: `services/*`, `orchestrator`, `shared/guardrails`)
+- [ ] Root `pyproject.toml` using a `uv` workspace (members: `services/*`, `orchestrator`, `shared/*`)
 - **Done when:** `uv sync` succeeds and `git status` shows no `.env` or `data/local/`.
 
 #### Step 1.2 — Synthetic seed data (45 min)
@@ -154,10 +156,12 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 - [ ] `data/seed/policies/`: 2 plan documents in Markdown (`PLN-GOLD-2026.md`, `PLN-SILVER-2026.md`) with numbered sections covering coverage, exclusions, prior auth, network and duplicates
 - **Done when:** the seed files exist and each test scenario above appears at least once.
 
-#### Step 1.3 — Shared guardrails: token vault (45 min)
-- [ ] `shared/guardrails/token_vault.py`: `tokenize(value, kind) -> "MBR-xxxx"` and `detokenize(token)`, with the mapping stored in SQLite and Fernet-encrypted using `TOKEN_VAULT_KEY`
-- [ ] Unit tests: a round trip works, and the same input gives the same token
-- **Done when:** `pytest shared/guardrails` passes.
+#### Step 1.3 — Shared sanitization + tokenization (45 min) ✅ done early
+- [x] `shared/tokenization`: `TokenVault.tokenize(value, kind) -> "MBR-xxxx"` and `detokenize(token, actor=, purpose=)`, values Fernet-encrypted in SQLite (`TOKEN_VAULT_KEY`), audit hook on detokenize
+- [x] `shared/sanitization`: pattern-based detector (SSN, MBI, MRN, member ID, email, phone, address, ZIP, DOB, names in context, card, IP, URL) and `Sanitizer` with label / mask / token modes, `sanitize_obj()` for JSON
+- [x] Unit tests, including a sanitizer + vault integration test
+- [x] Each package README documents the production approach
+- **Done when:** `uv run pytest` passes.
 
 #### Step 1.4 — Customer API (45 min)
 - [ ] `scripts/seed_db.py` loads members into `data/local/customer.db` with the member ID stored as a token
@@ -217,7 +221,7 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 - **Done when:** each run calls the tools, produces a valid recommendation and shows the full trace in LangSmith.
 
 #### Step 2.5 — Guardrail nodes (60 min)
-- [ ] `phi_guard_in`: wraps claim notes in `<untrusted_data>`, flags injection patterns, runs a regex PHI check (SSN, phone, email, names from the vault). Presidio is optional.
+- [ ] `phi_guard_in`: wraps claim notes in `<untrusted_data>`, flags injection patterns, runs `shared/sanitization` (token mode, with the member's known name/address added via `add_known_values`). Presidio is optional.
 - [ ] `validate_output`: checks the schema, checks that each cited `doc_id`/`section` was actually returned by `searchPolicy` in this run, and scans for PHI; on failure it retries the agent up to 2 times
 - [ ] `policy_rules`: applies the deterministic escalation rules from section 4
 - **Done when:** the injection claim is **not** approved and is flagged, and a fake citation becomes `ESCALATE`.
@@ -304,7 +308,8 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 |---|---|---|
 | Synthetic data only | `data/seed`, README disclaimer | HIPAA (no PHI in the POC) |
 | Minimum necessary | Tool field allow-lists, `/members/{token}` without PII | HIPAA Privacy Rule |
-| Tokenization | `shared/guardrails/token_vault.py` | HIPAA §164.312(a)(2)(iv), NIST SC-28 |
+| PHI detection + redaction | `shared/sanitization` | HIPAA minimum necessary, OWASP LLM02 |
+| Tokenization | `shared/tokenization` | HIPAA §164.312(a)(2)(iv), NIST SC-28 |
 | PHI detection in and out | `phi_guard_in`, `validate_output` | OWASP LLM02, NIST AI 600-1 |
 | Prompt injection defense | `<untrusted_data>` wrapping, read-only tools | OWASP LLM01, LLM06 |
 | Role-based access | JWT roles on the orchestrator and services | HIPAA §164.312(a), NIST AC |

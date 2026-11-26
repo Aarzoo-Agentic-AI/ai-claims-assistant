@@ -1,3 +1,5 @@
 # guardrails
 
-Shared controls: PHI tokenization and detection, prompt-injection filter, RBAC, audit log.
+Shared controls: prompt-injection filter, RBAC and the audit log.
+
+PII/PHI detection lives in [../sanitization](../sanitization) and the token vault in [../tokenization](../tokenization).
