@@ -4,12 +4,17 @@ version = "0.1.0"
 description = "POC: human-in-the-loop AI agent for healthcare claims review"
 requires-python = ">=3.11"
 dependencies = [
+    "guardrails",
+    "policy-rag",
     "sanitization",
     "tokenization",
 ]
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = [
+    "faker>=40.63.0",
+    "pytest>=8",
+]
 
 [tool.uv.workspace]
 members = [
@@ -23,9 +28,11 @@ members = [
 ]
 
 [tool.uv.sources]
+guardrails = { workspace = true }
+policy-rag = { workspace = true }
 sanitization = { workspace = true }
 tokenization = { workspace = true }
 
 [tool.pytest.ini_options]
-testpaths = ["shared"]
+testpaths = ["shared", "services"]
 addopts = "--import-mode=importlib"

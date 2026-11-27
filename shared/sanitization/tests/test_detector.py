@@ -45,6 +45,8 @@ def test_detects_entity(text, expected):
         "SSN 000-12-3456",  # impossible SSN
         "card 4111 1111 1111 1112",  # fails Luhn
         "version 999.300.1.2",  # not a valid IPv4
+        "PET / PET-CT 78811, 78812",  # CPT codes after "CT", not a ZIP
+        "MRI brain 70551, 70552, 70553",
     ],
 )
 def test_no_false_positive(text):

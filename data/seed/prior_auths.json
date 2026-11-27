@@ -1,0 +1,110 @@
+[
+  {
+    "auth_number": "PA-09001",
+    "member_id": "M-100006",
+    "cpt_codes": [
+      "72148"
+    ],
+    "units": 1,
+    "start_date": "2026-04-01",
+    "end_date": "2026-06-29",
+    "status": "APPROVED",
+    "decision_date": "2026-04-01"
+  },
+  {
+    "auth_number": "PA-10001",
+    "member_id": "M-100001",
+    "cpt_codes": [
+      "72148"
+    ],
+    "units": 1,
+    "start_date": "2026-09-01",
+    "end_date": "2026-11-29",
+    "status": "APPROVED",
+    "decision_date": "2026-09-01"
+  },
+  {
+    "auth_number": "PA-10002",
+    "member_id": "M-100005",
+    "cpt_codes": [
+      "73721"
+    ],
+    "units": 1,
+    "start_date": "2026-08-01",
+    "end_date": "2026-10-29",
+    "status": "APPROVED",
+    "decision_date": "2026-08-01"
+  },
+  {
+    "auth_number": "PA-10003",
+    "member_id": "M-100009",
+    "cpt_codes": [
+      "72148"
+    ],
+    "units": 1,
+    "start_date": "2026-06-01",
+    "end_date": "2026-08-29",
+    "status": "APPROVED",
+    "decision_date": "2026-06-01"
+  },
+  {
+    "auth_number": "PA-10004",
+    "member_id": "M-100002",
+    "cpt_codes": [
+      "22612"
+    ],
+    "units": 1,
+    "start_date": "2026-09-15",
+    "end_date": "2026-12-13",
+    "status": "APPROVED",
+    "decision_date": "2026-09-15"
+  },
+  {
+    "auth_number": "PA-10005",
+    "member_id": "M-100003",
+    "cpt_codes": [
+      "15823"
+    ],
+    "units": 1,
+    "start_date": "2026-08-15",
+    "end_date": "2026-11-12",
+    "status": "APPROVED",
+    "decision_date": "2026-08-15"
+  },
+  {
+    "auth_number": "PA-10006",
+    "member_id": "M-100006",
+    "cpt_codes": [
+      "72148"
+    ],
+    "units": 1,
+    "start_date": "2026-09-01",
+    "end_date": "2026-11-29",
+    "status": "APPROVED",
+    "decision_date": "2026-09-01"
+  },
+  {
+    "auth_number": "PA-10007",
+    "member_id": "M-100004",
+    "cpt_codes": [
+      "72148"
+    ],
+    "units": 1,
+    "start_date": "2026-10-01",
+    "end_date": "2026-12-29",
+    "status": "APPROVED",
+    "decision_date": "2026-10-01"
+  },
+  {
+    "auth_number": "PA-10008",
+    "member_id": "M-100011",
+    "cpt_codes": [
+      "70551"
+    ],
+    "units": 1,
+    "start_date": "2026-08-01",
+    "end_date": "2026-10-29",
+    "status": "APPROVED",
+    "decision_date": "2026-08-01"
+  }
+]

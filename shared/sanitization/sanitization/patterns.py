@@ -109,6 +109,11 @@ def ipv4_valid(value: str) -> bool:
 _MBI_A = "[AC-HJKMNP-RT-Y]"
 _MBI_AN = "[AC-HJKMNP-RT-Y0-9]"
 
+_US_STATES = (
+    "AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|"
+    "NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|PR|GU|VI|AS|MP"
+)
+
 _STREET_SUFFIX = (
     r"(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Court|Ct|"
     r"Way|Place|Pl|Terrace|Ter|Circle|Cir|Parkway|Pkwy|Highway|Hwy|Square|Sq|Trail|Trl)s?"
@@ -195,10 +200,11 @@ DEFAULT_PATTERNS: tuple[PiiPattern, ...] = (
         0.7,
     ),
     PiiPattern(
-        # ZIP after a state code ("IL 62704") to avoid flagging CPT codes.
+        # ZIP in "City, ST 12345" form only. A bare "CT 78811" is a CPT code
+        # after "PET-CT", not Connecticut, so the comma is required.
         "zip_after_state",
         EntityType.ZIP_CODE,
-        re.compile(r"\b[A-Z]{2}\s+(\d{5}(?:-\d{4})?)\b"),
+        re.compile(rf",\s*(?:{_US_STATES})\s+(\d{{5}}(?:-\d{{4}})?)\b"),
         0.75,
         group=1,
     ),

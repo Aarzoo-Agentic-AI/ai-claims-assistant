@@ -1,0 +1,117 @@
+[
+  {
+    "provider_id": "P1",
+    "name": "Northside Family Medicine",
+    "npi": "1163763414",
+    "specialty": "Family Medicine",
+    "in_network_plans": [
+      "GOLD-PPO-2026",
+      "SILVER-PPO-2026",
+      "BRONZE-EPO-2026"
+    ],
+    "fictitious": true
+  },
+  {
+    "provider_id": "P2",
+    "name": "Lakeview Internal Medicine",
+    "npi": "1841102910",
+    "specialty": "Internal Medicine",
+    "in_network_plans": [
+      "GOLD-PPO-2026",
+      "SILVER-PPO-2026",
+      "BRONZE-EPO-2026"
+    ],
+    "fictitious": true
+  },
+  {
+    "provider_id": "P3",
+    "name": "Riverbend Imaging Center",
+    "npi": "1940473444",
+    "specialty": "Diagnostic Imaging Facility",
+    "in_network_plans": [
+      "GOLD-PPO-2026",
+      "SILVER-PPO-2026",
+      "BRONZE-EPO-2026"
+    ],
+    "fictitious": true
+  },
+  {
+    "provider_id": "P4",
+    "name": "Summit Orthopedics and Spine",
+    "npi": "1613101678",
+    "specialty": "Orthopedic Surgery",
+    "in_network_plans": [
+      "GOLD-PPO-2026",
+      "SILVER-PPO-2026",
+      "BRONZE-EPO-2026"
+    ],
+    "fictitious": true
+  },
+  {
+    "provider_id": "P5",
+    "name": "Harbor Physical Therapy",
+    "npi": "1905034389",
+    "specialty": "Physical Therapy",
+    "in_network_plans": [
+      "GOLD-PPO-2026",
+      "SILVER-PPO-2026",
+      "BRONZE-EPO-2026"
+    ],
+    "fictitious": true
+  },
+  {
+    "provider_id": "P6",
+    "name": "Crestwood Plastic and Reconstructive Surgery",
+    "npi": "1630026114",
+    "specialty": "Plastic Surgery",
+    "in_network_plans": [
+      "GOLD-PPO-2026",
+      "SILVER-PPO-2026",
+      "BRONZE-EPO-2026"
+    ],
+    "fictitious": true
+  },
+  {
+    "provider_id": "P7",
+    "name": "Metro General Hospital Emergency Dept",
+    "npi": "1959016951",
+    "specialty": "Emergency Medicine",
+    "in_network_plans": [
+      "GOLD-PPO-2026",
+      "SILVER-PPO-2026"
+    ],
+    "fictitious": true
+  },
+  {
+    "provider_id": "P8",
+    "name": "Valley Independent Clinic",
+    "npi": "1732335231",
+    "specialty": "Family Medicine",
+    "in_network_plans": [],
+    "fictitious": true
+  },
+  {
+    "provider_id": "P9",
+    "name": "Coastal Radiology Associates",
+    "npi": "1336895192",
+    "specialty": "Radiology",
+    "in_network_plans": [
+      "GOLD-PPO-2026",
+      "SILVER-PPO-2026",
+      "BRONZE-EPO-2026"
+    ],
+    "fictitious": true
+  },
+  {
+    "provider_id": "P10",
+    "name": "HomeCare Medical Supply",
+    "npi": "1751345541",
+    "specialty": "Durable Medical Equipment",
+    "in_network_plans": [
+      "GOLD-PPO-2026",
+      "SILVER-PPO-2026",
+      "BRONZE-EPO-2026"
+    ],
+    "fictitious": true
+  }
+]

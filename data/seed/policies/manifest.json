@@ -1,0 +1,51 @@
+{
+  "tenant_id": "mock-healthcare-test-co",
+  "note": "Fictitious policy documents for software testing. sha256 must match the file, or ingestion quarantines it. Update the hash only after reviewing a changed file.",
+  "documents": [
+    {
+      "file": "gold-ppo-eoc.pdf",
+      "doc_id": "GOLD-PPO-EOC-2026",
+      "doc_type": "EOC",
+      "plan_ids": ["GOLD-PPO-2026"],
+      "classification": "public",
+      "allowed_roles": ["adjuster", "senior_adjuster", "clinical_reviewer", "auditor"],
+      "sha256": "f40d987c7a701a55a5f2e706f12ae4c905c93524e8ff18fdd1347d88d2b0f0f5"
+    },
+    {
+      "file": "silver-ppo-eoc.pdf",
+      "doc_id": "SILVER-PPO-EOC-2026",
+      "doc_type": "EOC",
+      "plan_ids": ["SILVER-PPO-2026"],
+      "classification": "public",
+      "allowed_roles": ["adjuster", "senior_adjuster", "clinical_reviewer", "auditor"],
+      "sha256": "bdfd84af0cf3170d9dc308645ded97ab89aa4b951facbd1b88597a9fb3884bef"
+    },
+    {
+      "file": "bronze-epo-eoc.pdf",
+      "doc_id": "BRONZE-EPO-EOC-2026",
+      "doc_type": "EOC",
+      "plan_ids": ["BRONZE-EPO-2026"],
+      "classification": "public",
+      "allowed_roles": ["adjuster", "senior_adjuster", "clinical_reviewer", "auditor"],
+      "sha256": "234f0a64c46c40fa76cbd285b7b23337d2cc813740dd3f2547e3c90b330c6df6"
+    },
+    {
+      "file": "medical-policy-advanced-imaging.pdf",
+      "doc_id": "MP-RAD-001",
+      "doc_type": "MEDICAL_POLICY",
+      "plan_ids": ["GOLD-PPO-2026", "SILVER-PPO-2026", "BRONZE-EPO-2026"],
+      "classification": "internal",
+      "allowed_roles": ["adjuster", "senior_adjuster", "clinical_reviewer", "auditor"],
+      "sha256": "ad8b539f38a68469a2ba7db9dc9710a33d8bc977d41e496fd3af71c94172c04c"
+    },
+    {
+      "file": "prior-auth-list.pdf",
+      "doc_id": "PRIOR-AUTH-LIST-2026",
+      "doc_type": "PA_LIST",
+      "plan_ids": ["GOLD-PPO-2026", "SILVER-PPO-2026", "BRONZE-EPO-2026"],
+      "classification": "internal",
+      "allowed_roles": ["adjuster", "senior_adjuster", "clinical_reviewer", "auditor"],
+      "sha256": "e97ceda01ead44c0dae0e313ddb48fabbb0033f4a7a135dc820706d995e74baa"
+    }
+  ]
+}
