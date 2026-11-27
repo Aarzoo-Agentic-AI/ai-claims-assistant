@@ -7,6 +7,7 @@ dependencies = [
     "claims-api",
     "customer-api",
     "guardrails",
+    "orchestrator",
     "policy-rag",
     "sanitization",
     "tokenization",
@@ -34,10 +35,11 @@ members = [
 claims-api = { workspace = true }
 customer-api = { workspace = true }
 guardrails = { workspace = true }
+orchestrator = { workspace = true }
 policy-rag = { workspace = true }
 sanitization = { workspace = true }
 tokenization = { workspace = true }
 
 [tool.pytest.ini_options]
-testpaths = ["shared", "services"]
+testpaths = ["shared", "services", "orchestrator"]
 addopts = "--import-mode=importlib"

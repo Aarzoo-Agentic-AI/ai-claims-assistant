@@ -77,6 +77,16 @@ uv run uvicorn policy_rag.main:app   --port 8003 --reload   # Policy RAG search 
 
 The orchestrator (:8000) and workbench (:3000) are added on Days 2–3 (see [PLAN.md](PLAN.md)).
 
+### 3b. Check the LLM (Day 2)
+
+Set `GROQ_API_KEY` in `.env` (free at console.groq.com) and `LLM_MODEL=openai/gpt-oss-120b`. Optionally set `LANGSMITH_API_KEY`, using a write-only tracing key.
+
+```powershell
+uv run python scripts/llm_smoke.py
+```
+
+It prints Groq's reply, and shows that a message containing a fake SSN is **blocked before sending**. With LangSmith configured, the run appears in the `ai-claims-assistant` project with PII redacted. See [orchestrator/README.md](orchestrator/README.md).
+
 ### 4. Get a login token and a member token
 
 **Login token (JWT).** Valid for 60 minutes; add `--ttl 480` for longer.
@@ -188,6 +198,8 @@ uv run python -m policy_rag.prepare; uv run python -m policy_rag.index
 | `index … skipped <id>: integrity_check_failed` | The chunk file was edited after ingestion; re-run `policy_rag.prepare` |
 | `403 high-dollar claim: a senior adjuster must decide` | Use a `senior_adjuster` token for claims over $10,000 |
 | `409 cannot change status from APPROVED to …` | Decisions are final; re-run `seed_db.py` to reset the queue |
+| `model ... does not exist or you do not have access to it` | The hosted model was retired; set `LLM_MODEL` (Groq: `openai/gpt-oss-120b`) |
+| `GROQ_API_KEY is not set` | Add it to `.env` |
 | `401 invalid token` | Token expired, or minted with a different `JWT_SECRET`; mint a new one |
 | `404 member not found` | Use the `MBR-` token from `member_tokens.py`, not `M-1000xx` |
 | `could not decrypt value: wrong TOKEN_VAULT_KEY?` | The key changed after seeding; reset (step 6) |

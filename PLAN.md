@@ -4,7 +4,7 @@ A human-in-the-loop AI agent that helps adjusters review healthcare claims. It g
 
 - **Timebox:** 2–3 days, local only
 - **Data:** synthetic only, never real PHI
-- **Status:** Day 1 done (Steps 1.1–1.7, checkpoint passed: all three services run together). Next: Day 2, Step 2.1
+- **Status:** Day 1 done (Steps 1.1–1.7, checkpoint passed). Day 2: Step 2.1 done. Next: Step 2.2 (tools)
 
 ---
 
@@ -28,13 +28,13 @@ The POC is done when an adjuster can open a claim in the workbench, click **Anal
 | Layer | Choice |
 |---|---|
 | Agent framework | LangGraph (Python) |
-| LLM | Groq for the POC; switchable to OpenAI (production default) or Claude through `LLM_PROVIDER` |
+| LLM | Groq for the POC (`openai/gpt-oss-120b`; Llama 3.3 70B was retired on Groq); switchable to OpenAI (production default) or Claude (`claude-sonnet-5-5`) through `LLM_PROVIDER` / `LLM_MODEL` |
 | APIs | FastAPI |
 | UI | Next.js (App Router) + Tailwind |
 | Vector DB | ChromaDB, persisted locally |
 | Embeddings | Local `all-MiniLM-L6-v2` via Chroma's ONNX runtime (no PyTorch; model checked by SHA-256, cached in `~/.cache/chroma`) |
 | Data stores | SQLite (mock data, checkpoints, audit log) |
-| Evals and tracing | LangSmith (with input/output masking) |
+| Evals and tracing | LangSmith, with every uploaded run redacted by the sanitizer (not just inputs/outputs) |
 | Python tooling | `uv`, Python 3.11+ |
 
 > Groq and LangSmith are the only services that leave the machine. That is acceptable **only because all data is synthetic and identifiers are tokenized**. Before using real data, check for a BAA and zero data retention with every vendor.
@@ -254,13 +254,18 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 
 ### Day 2: Orchestrator, agent, guardrails, human in the loop
 
-#### Step 2.1 — LLM provider switch (30 min)
-- [ ] `orchestrator/app/llm.py`: `get_llm()` uses `init_chat_model(LLM_MODEL, model_provider=LLM_PROVIDER, temperature=0)`
-- [ ] Smoke test script that sends "Say hello" through Groq
-- **Done when:** the script prints a response and the run appears in LangSmith.
+#### Step 2.1 — LLM provider switch (30 min) ✅
+- [x] Package `orchestrator/orchestrator/` (same pattern as the services; run command `orchestrator.main:app`)
+- [x] `orchestrator/llm.py`: `get_llm()` uses `init_chat_model(model, model_provider=LLM_PROVIDER, temperature=0)` with a timeout (30 s), 2 retries and an output cap (2048 tokens). Providers allow-listed (`groq`, `openai`, `anthropic`); a missing key or model fails clearly at startup
+  - Defaults: Groq `openai/gpt-oss-120b` (Llama 3.3 70B is no longer on Groq), Claude `claude-sonnet-5-5`; OpenAI needs `LLM_MODEL`
+- [x] **`PiiGuard` on every LLM call** (set on the model, so it survives `bind_tools` / `with_structured_output`): scans every outgoing message (text, content blocks, tool-call arguments) and **blocks** the call if it finds PII; vault tokens pass. The error carries counts only. This is the single point where data reaches an LLM vendor.
+- [x] `orchestrator/tracing.py`: LangSmith only through a redacting client. Env auto-tracing is switched off, so tracing happens only inside `traced()`. The sanitizer runs on inputs, outputs, metadata **and the whole run before upload** (`process_buffered_run_ops`): model settings, the serialized model and error text are uploaded too, and a first version that redacted only inputs/outputs leaked them (found by capturing the uploaded bytes).
+- [x] `scripts/llm_smoke.py`: "Say hello" through the configured provider + a fake SSN/phone that must be blocked
+- [x] Tests (no keys needed): provider switch, defaults, limits, missing key, guard on every message type, guard after `bind`, known-value names, and the **exact bytes uploaded to LangSmith** contain no PII
+- **Done when:** the script prints a response and the run appears in LangSmith. ✅ Groq replied in 0.5 s, the PII call was blocked before sending (`{'SSN': 1, 'PHONE': 1}`), and the trace was sent redacted. (Your LangSmith key is a write-only tracing key, so the run was checked at the upload boundary rather than read back.)
 
 #### Step 2.2 — Tools (45 min)
-- [ ] `orchestrator/app/agent/tools.py`: five `@tool` functions that call the services over HTTP (`httpx`) with a timeout
+- [ ] `orchestrator/agent/tools.py`: five `@tool` functions that call the services over HTTP (`httpx`) with a timeout
 - [ ] Each tool returns only the fields listed in section 4
 - **Done when:** calling each tool directly in a test returns the expected data.
 
@@ -380,7 +385,8 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 | Audit trail (hash chain) | `shared/guardrails/audit.py` | HIPAA §164.312(b), NIST AU |
 | Human approval required | LangGraph `interrupt()`; claims-api status PATCH accepts only human reviewer roles (never `claims_agent`), senior adjuster over $10,000, allowed transitions only | NIST AI RMF (Manage), state AI-in-insurance laws |
 | Untrusted claim notes | PII tokenized and injection scanned at intake (claims-api seed); `notes_flags` on every claim | OWASP LLM01/LLM02, HIPAA minimum necessary |
-| Trace masking | LangSmith hide/anonymize settings | HIPAA, vendor risk |
+| PII blocked at the LLM boundary | `PiiGuard` on every chat-model call (fail closed) | HIPAA minimum necessary, OWASP LLM02, vendor risk (no BAA with Groq) |
+| Trace masking | Redacting LangSmith client: whole run sanitized before upload; env auto-tracing off | HIPAA, vendor risk |
 | Secrets | `.env` gitignored, `.env.example` only | NIST IA |
 | Model governance | `prompt_version` + `model` on every record, model card | NIST AI RMF (Govern, Map) |
 
@@ -405,6 +411,7 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 | Risk | Mitigation |
 |---|---|
 | Groq model is unreliable at tool calling or structured output | Schema validation + 2 retries; swap the model or provider through `.env` |
+| A hosted model is retired (Llama 3.3 70B disappeared from Groq) | Model is config (`LLM_MODEL`), not code; the smoke test catches it; check `client.models.list()` |
 | Hallucinated policy citations | Check citations against this run's search results; escalate on failure |
 | The 2–3 day timebox slips | Cut SSE streaming, Presidio, the audit page and the multi-provider eval first |
 | Raw identifiers leak into traces | Tokenize before the LLM; enable LangSmith masking |
