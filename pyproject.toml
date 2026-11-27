@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "POC: human-in-the-loop AI agent for healthcare claims review"
 requires-python = ">=3.11"
 dependencies = [
+    "customer-api",
     "guardrails",
     "policy-rag",
     "sanitization",
@@ -13,6 +14,7 @@ dependencies = [
 [dependency-groups]
 dev = [
     "faker>=40.63.0",
+    "httpx>=0.28",
     "pytest>=8",
 ]
 
@@ -28,6 +30,7 @@ members = [
 ]
 
 [tool.uv.sources]
+customer-api = { workspace = true }
 guardrails = { workspace = true }
 policy-rag = { workspace = true }
 sanitization = { workspace = true }

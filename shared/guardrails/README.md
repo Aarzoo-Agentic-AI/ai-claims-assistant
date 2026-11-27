@@ -5,7 +5,8 @@ Shared controls used across the pipeline. PII/PHI detection lives in [../sanitiz
 | Module | Status | Purpose |
 |---|---|---|
 | `injection.py` | ✅ POC | Prompt-injection detection and untrusted-data wrapping |
-| RBAC | Step 2.8 | Role checks on routes and tools |
+| `auth.py` | ✅ POC | Dev JWTs: mint (`scripts/dev_token.py`) and verify; `Principal` with roles |
+| RBAC | Step 2.8 | Central role/tool matrix (services check roles per route today) |
 | Audit log | Step 2.7 | Append-only, hash-chained audit trail |
 
 ## Prompt-injection detection (POC)
@@ -29,7 +30,21 @@ These are weighted regex rules: instruction overrides, role changes, fake `SYSTE
 
 **Results only list rule names, never the text**, so they're safe to log.
 
-## Production
+## Authentication (POC)
+
+```python
+from guardrails import create_token, verify_token
+
+token = create_token("alice", ["adjuster"])     # signed with $JWT_SECRET, 60 min
+verify_token(token)                              # Principal(subject='alice', roles=frozenset({'adjuster'}))
+```
+
+- Tokens are HS256, and signature, issuer, expiry and issued-at are all required. Unsigned (`alg: none`) and expired tokens are rejected.
+- Roles: `adjuster`, `senior_adjuster`, `clinical_reviewer`, `auditor`, and `claims_agent` (the agent's service identity). Unknown roles can't be minted, and are dropped if present in a token.
+- Without a `JWT_SECRET` of at least 32 characters, minting and verifying both fail.
+- **Production:** tokens come from the identity provider (OIDC), with RS256/ES256 checked against its JWKS. Services use mTLS or workload identity. Minting tokens locally is for development only.
+
+## Production (prompt injection)
 
 - **Add a trained classifier** (e.g. Meta Prompt Guard, Azure AI Content Safety Prompt Shields, Lakera Guard, or a fine-tuned model) alongside the rules. Regex misses paraphrases, other languages and encoded payloads (base64, homoglyphs).
 - **Rely on the architecture, not on detection.** The agent's tools are read-only, a human approves every decision, and untrusted text is always wrapped and labelled as data in the system prompt. Detection is one layer; it must never be the only one.

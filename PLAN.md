@@ -4,7 +4,7 @@ A human-in-the-loop AI agent that helps adjusters review healthcare claims. It g
 
 - **Timebox:** 2–3 days, local only
 - **Data:** synthetic only, never real PHI
-- **Status:** Day 1 in progress. Steps 1.1, 1.2 and 1.3 done; guarded policy ingestion and the retrieval guard (parts of 1.6/1.7) done
+- **Status:** Day 1 in progress. Steps 1.1, 1.2, 1.3 and 1.4 done; guarded policy ingestion and the retrieval guard (parts of 1.6/1.7) done
 
 ---
 
@@ -54,8 +54,8 @@ ai-claims-assistant/
 ├─ shared/
 │  ├─ sanitization/      # PII/PHI detection + redaction (pattern-based POC)
 │  ├─ tokenization/      # Token vault: deterministic, encrypted, audited detokenize
-│  └─ guardrails/        # Prompt-injection filter, RBAC, audit log
-├─ scripts/              # generate_seed.py, seed_db.py
+│  └─ guardrails/        # Prompt-injection filter, dev JWT auth, RBAC, audit log
+├─ scripts/              # generate_seed.py, seed_db.py, dev_token.py
 ├─ data/
 │  ├─ seed/              # synthetic members/providers/PAs/claims, answer key, policy PDFs + manifest
 │  └─ local/             # generated SQLite DBs + Chroma store (gitignored)
@@ -106,7 +106,7 @@ search ──► Chroma pre-filter (tenant, role, plan, classification) ──�
 | Tool | Calls | Returns (minimum necessary) |
 |---|---|---|
 | `getClaim(claim_id)` | claims-api `GET /claims/{id}` | CPT/ICD-10 codes, amounts, dates, provider, member token |
-| `getCustomer(member_token)` | customer-api `GET /members/{token}` | plan ID, eligibility window, deductible/OOP met, with **no** name, SSN or address |
+| `getCustomer(member_token, service_date)` | customer-api `GET /members/{token}` + `GET /members/{token}/eligibility?date=` | plan ID, eligibility window, eligible on the date of service (+ reason), deductible/OOP met and remaining, with **no** name, DOB, SSN, address or contact details |
 | `searchPolicy(query, plan_id, service_date)` | policy-rag `POST /search` | top 5 chunks that pass the retrieval guard, with `citation` (`doc_id §section`), `quote`, pages |
 | `getClaimHistory(member_token)` | claims-api `GET /members/{token}/claims` | prior claims within 365 days, max 50 |
 | `generateRecommendation(...)` | orchestrator (local) | validated recommendation with status `PENDING_REVIEW` |
@@ -188,16 +188,21 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 - [x] Each package README documents the production approach
 - **Done when:** `uv run pytest` passes.
 
-#### Step 1.4 — Customer API (45 min)
-- [ ] `scripts/seed_db.py` loads members into `data/local/customer.db` with the member ID stored as a token
-- [ ] FastAPI `:8002`:
-  - `GET /members/{token}` returns plan + eligibility only
-  - `GET /members/{token}/pii` requires the `adjuster` role; it is used by the UI only, never by the agent
-- [ ] `GET /health`
-- **Done when:** Swagger at `http://localhost:8002/docs` returns a member **without** name, SSN or address.
+#### Step 1.4 — Customer API (45 min) ✅
+- [x] `scripts/seed_db.py` loads `members.json` into `data/local/customer.db` with **no plain PII at rest**: the member ID becomes its `MBR-` token, and name, DOB, SSN, address, phone and email are stored as vault tokens (values Fernet-encrypted in the token vault). Idempotent, because tokens are deterministic.
+- [x] `shared/guardrails/auth.py`: dev HS256 JWTs (`scripts/dev_token.py alice adjuster`), roles `adjuster`, `senior_adjuster`, `clinical_reviewer`, `auditor`, `claims_agent`. Reused by every service.
+- [x] FastAPI `:8002` (`customer_api.main:app`):
+  - `GET /members/{token}`: plan, eligibility window, deductible/OOP (limit, met, remaining) only
+  - `GET /members/{token}/eligibility?date=`: `eligible` + `reason` (`active`, `before_coverage_start`, `coverage_ended`)
+  - `GET /members/{token}/pii`: `adjuster`/`senior_adjuster` only, needs `X-Purpose-Of-Use`, used by the UI and never by the agent. Never returns the SSN. Every request (granted or denied) and every decrypted field is audited; if the audit write fails, no PII is returned (503). `Cache-Control: no-store`.
+  - `GET /health`
+- [x] Fixed response models (`extra="forbid"`), read-only SQLite, identical 404 for unknown and malformed tokens
+- [x] Tests: no PII in the DB or in any agent-route response (sanitizer with every member's real values as known values); eligibility around M-100008's termination; 401/403/404; purpose rules; audit records hold no PII; fail closed
+- **Done when:** Swagger at `http://localhost:8002/docs` returns a member **without** name, SSN or address. ✅
 
 #### Step 1.5 — Claims API (45 min)
-- [ ] Seed claims into `data/local/claims.db`
+- [ ] Seed claims into `data/local/claims.db` (extend `scripts/seed_db.py`), with `member_id` replaced by the same `MBR-` token as customer-api
+- [ ] Package `claims_api`; JWT roles via `guardrails.auth`, same pattern as customer-api
 - [ ] FastAPI `:8001`:
   - `GET /claims?status=`
   - `GET /claims/{id}`
@@ -274,7 +279,7 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 
 #### Step 2.8 — Orchestrator API (45 min)
 - [ ] FastAPI `:8000`:
-  - `POST /auth/login`: mock JWT with role `adjuster`, `senior_adjuster` or `auditor`
+  - `POST /auth/login`: mock JWT (`guardrails.auth.create_token`) with role `adjuster`, `senior_adjuster` or `auditor`
   - `GET /claims`
   - `GET /claims/{id}`: proxies claims-api; de-tokenizes for the adjuster role only
   - `POST /agent/run/{claim_id}`: runs until the interrupt, then returns `thread_id` + recommendation (SSE streaming is optional)
@@ -350,7 +355,9 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 | Guarded document ingestion | `policy_rag.prepare`: integrity, injection quarantine, PII tokenized before chunking, final re-scan | HIPAA §164.312(c) integrity, OWASP LLM01/LLM02/LLM03 (supply chain) |
 | Access control on retrieved knowledge | Auth metadata per chunk; Chroma pre-filter + `RetrievalGuard` post-check | HIPAA §164.312(a), minimum necessary, NIST AC-3/AC-6 |
 | Retrieval integrity | `content_sha256` checked on every result | NIST SI-7 |
-| Role-based access | JWT roles on the orchestrator and services | HIPAA §164.312(a), NIST AC |
+| Role-based access | JWT roles (`guardrails.auth`) checked per route on every service | HIPAA §164.312(a), §164.312(d), NIST AC-3, IA-2 |
+| No plain PII at rest in the mock APIs | `customer.db` stores vault tokens only; values encrypted in the vault | HIPAA §164.312(a)(2)(iv), NIST SC-28 |
+| Purpose of use + fail-closed audit on PII reads | customer-api `/pii` | HIPAA §164.502(b), §164.312(b), NIST AU-2 |
 | Audit trail (hash chain) | `shared/guardrails/audit.py` | HIPAA §164.312(b), NIST AU |
 | Human approval required | LangGraph `interrupt()`, status PATCH needs a reviewer | NIST AI RMF (Manage), state AI-in-insurance laws |
 | Trace masking | LangSmith hide/anonymize settings | HIPAA, vendor risk |
@@ -395,13 +402,15 @@ uv run pytest                              # all tests
 uv run python scripts/generate_seed.py     # synthetic data + answer key (already committed)
 uv run python -m policy_rag.prepare        # guarded ingestion -> data/local/policy_chunks.jsonl
 uv run python -m policy_rag.index          # embed into Chroma (Step 1.6)
-uv run python scripts/seed_db.py           # SQLite for the mock APIs (Steps 1.4/1.5)
+uv run python scripts/seed_db.py           # SQLite for the mock APIs (needs TOKEN_VAULT_KEY)
+uv run python scripts/dev_token.py alice adjuster   # dev JWT for Swagger/curl (needs JWT_SECRET)
+uv run python scripts/member_tokens.py              # member ID -> MBR- token, for calling the APIs
 
-# separate terminals
-uvicorn app.main:app --app-dir services/claims-api   --port 8001 --reload
-uvicorn app.main:app --app-dir services/customer-api --port 8002 --reload
-uvicorn app.main:app --app-dir services/policy-rag   --port 8003 --reload
-uvicorn app.main:app --app-dir orchestrator          --port 8000 --reload
+# separate terminals (each service has its own package name, so no `app` clashes)
+uv run uvicorn claims_api.main:app   --port 8001 --reload
+uv run uvicorn customer_api.main:app --port 8002 --reload
+uv run uvicorn policy_rag.main:app   --port 8003 --reload
+uv run uvicorn orchestrator.main:app --port 8000 --reload
 
 cd workbench; npm install; npm run dev   # http://localhost:3000
 ```
