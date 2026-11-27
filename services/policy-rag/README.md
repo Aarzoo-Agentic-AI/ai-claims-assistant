@@ -55,6 +55,35 @@ The first group of fields supports citations and lineage; the second is the **au
 
 If a document contained PHI, its chunks would be raised to `restricted` with `contains_phi: true`. Then only roles cleared for PHI, with a PHI purpose of use, could retrieve them.
 
+## Indexing into Chroma (Step 1.6)
+
+```powershell
+uv run python -m policy_rag.index    # data/local/policy_chunks.jsonl -> data/local/chroma
+```
+
+```
+indexed 136 chunks (136 added, 0 replaced, 0 unchanged, 0 removed, 0 skipped) with all-MiniLM-L6-v2/onnx
+```
+
+- **Guarded again before indexing.** A chunk is skipped (reported, never indexed) if:
+  - its text no longer matches `content_sha256` (`integrity_check_failed`)
+  - auth metadata is missing (`missing_auth_metadata`)
+  - it comes from another pipeline version (`pipeline_version_mismatch`)
+  - its document was quarantined (`document_quarantined`)
+- **What's stored:** the embedding is computed from `embed_text`, but the stored document is the plain `text`, so the retrieval guard's hash check holds. All metadata is stored, including auth metadata, `embed_sha256` and `embedding_model`.
+- **Synced and idempotent:**
+  - new chunks are added
+  - changed chunks are replaced (delete + add, never `update`, which merges metadata and could keep a removed `role_*` flag)
+  - unchanged chunks are skipped
+  - chunks no longer in the file are removed
+- **One collection per tenant** (`policies__<tenant_id>`), cosine distance. It records the embedding model, and a model change rebuilds the collection.
+- **Local only:**
+  - Chroma runs in-process from a folder with **telemetry off**.
+  - Embeddings come from `all-MiniLM-L6-v2` through Chroma's ONNX runtime (no PyTorch). The model is downloaded once to `~/.cache/chroma` and verified by SHA-256; after that it runs offline.
+- **Report:** `data/local/policy_index_report.json` holds counts and skip reasons only.
+
+`PolicyIndex.search(query, ctx, k)` embeds the query, applies `chroma_where(ctx)` as a pre-filter, fetches `3 × k` (the guard may drop more) and returns `RetrievedChunk`s with `score = 1 − cosine distance`. It returns nothing for a caller with no clearance or an unknown tenant. The `/search` API (Step 1.7) passes these results through `RetrievalGuard`.
+
 ## Retrieval guard (after the vector search)
 
 `RetrievalGuard.apply(results, AccessContext)` runs on every search result before anything reaches the LLM:
@@ -75,6 +104,8 @@ The access rules are applied twice:
 ## Tests
 
 `uv run pytest services/policy-rag` covers:
+- indexing: re-run is a no-op; tampered, unlabelled, outdated or quarantined chunks are skipped; removed chunks leave the index; changed access metadata fully replaces the old; a model change rebuilds; telemetry is off
+- search: Bronze never returns Gold/Silver EOC chunks, every result passes `check_access`, and fail-closed contexts return nothing. A real-model test checks that the expected sections rank first (skipped if the model isn't downloaded)
 - ingestion of the real PDFs, including table quality and citation chunks
 - every citation in `data/seed/scenarios.json` existing as a chunk
 - quarantine of tampered sources and injected documents
@@ -96,4 +127,5 @@ The access rules are applied twice:
 | **Access control** | Metadata filters + post-check | Same, plus vector-store native RBAC/row-level security (e.g. pgvector + Postgres RLS, OpenSearch document-level security), per-tenant collections or indexes |
 | **Integrity** | Content hash per chunk | Same, plus signed chunk records or a hash chain per index build; alerts on mismatches |
 | **Monitoring** | Report file | Metrics on quarantines and blocked retrievals by reason; alert on spikes (possible attack or misconfiguration); retrieval quality evals in CI |
+| **Embeddings and search** | all-MiniLM-L6-v2 (384-dim), dense only | A domain-tuned or larger embedding model, hosted under a BAA or self-hosted; hybrid BM25 + vector search with a reranker; retrieval recall/precision evals per release |
 | **Storage** | Local JSONL + Chroma | Encrypted at rest (KMS), private networking, backups; embedding API under a BAA, or self-hosted embeddings |

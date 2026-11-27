@@ -9,6 +9,7 @@ dependencies = [
     "sanitization",
     "tokenization",
     "guardrails",
+    "chromadb>=1.0",
 ]
 
 [build-system]

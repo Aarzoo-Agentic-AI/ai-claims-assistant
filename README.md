@@ -52,6 +52,7 @@ Paste each value into `.env`. Never commit `.env` and never share the keys.
 
 ```powershell
 uv run python -m policy_rag.prepare    # policy PDFs -> data/local/policy_chunks.jsonl (guarded ingestion)
+uv run python -m policy_rag.index      # guarded chunks -> data/local/chroma (local embeddings)
 uv run python scripts/seed_db.py       # members -> customer.db; claims, providers, PAs -> claims.db; vault -> token_vault.db
 ```
 
@@ -61,6 +62,8 @@ Expected output:
 customer.db: 12 members -> data\local\customer.db
 claims.db:   10 providers, 9 prior_auths, 49 claims, 1 notes_injection_flagged, 1 notes_pii_redacted -> data\local\claims.db
 ```
+
+`policy_rag.index` prints `indexed 136 chunks (136 added, …)` the first time and `(0 added, 0 replaced, 136 unchanged, …)` after that. The first run downloads the embedding model once (about 80 MB, to `~/.cache/chroma`); after that everything runs offline.
 
 `seed_db.py` is safe to re-run: the same member always gets the same token. `data/seed/*.json` is already committed. Only run `uv run python scripts/generate_seed.py` if you change the generator.
 
@@ -156,6 +159,10 @@ Audit logs: `data/local/audit/claims_api.jsonl` and `customer_api.jsonl` (one JS
 ```powershell
 Remove-Item data/local/customer.db, data/local/claims.db, data/local/token_vault.db
 uv run python scripts/seed_db.py
+
+# Policy index (rebuild from the PDFs)
+Remove-Item -Recurse data/local/chroma
+uv run python -m policy_rag.prepare; uv run python -m policy_rag.index
 ```
 
 ### Troubleshooting
@@ -165,6 +172,8 @@ uv run python scripts/seed_db.py
 | `TOKEN_VAULT_KEY is not set` | Add it to `.env` (step 1) |
 | `JWT_SECRET must be set to at least 32 characters` | Add or lengthen it in `.env` (step 1) |
 | `customer.db not found` / `claims.db not found` | Run `seed_db.py` (step 2) |
+| `policy_chunks.jsonl … not found. Run: uv run python -m policy_rag.prepare` | Run `prepare` before `index` (step 2) |
+| `index … skipped <id>: integrity_check_failed` | The chunk file was edited after ingestion; re-run `policy_rag.prepare` |
 | `403 high-dollar claim: a senior adjuster must decide` | Use a `senior_adjuster` token for claims over $10,000 |
 | `409 cannot change status from APPROVED to …` | Decisions are final; re-run `seed_db.py` to reset the queue |
 | `401 invalid token` | Token expired, or minted with a different `JWT_SECRET`; mint a new one |

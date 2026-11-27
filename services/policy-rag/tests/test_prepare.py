@@ -12,13 +12,7 @@ ROOT = Path(__file__).resolve().parents[3]
 MANIFEST = ROOT / "data/seed/policies/manifest.json"
 
 
-@pytest.fixture(scope="module")
-def ingested(tmp_path_factory):
-    out_dir = tmp_path_factory.mktemp("ingest")
-    out, report = out_dir / "chunks.jsonl", out_dir / "report.json"
-    code = run(MANIFEST, out, report, pii_mode="label", pii_action="redact")
-    records = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
-    return code, {r["id"]: r for r in records}, json.loads(report.read_text(encoding="utf-8"))
+# `ingested` (guarded ingestion of the real PDFs, run once per session) is in conftest.py.
 
 
 def test_all_documents_pass_guards(ingested):

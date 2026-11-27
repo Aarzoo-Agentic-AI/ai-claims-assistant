@@ -4,7 +4,7 @@ A human-in-the-loop AI agent that helps adjusters review healthcare claims. It g
 
 - **Timebox:** 2–3 days, local only
 - **Data:** synthetic only, never real PHI
-- **Status:** Day 1 in progress. Steps 1.1, 1.2, 1.3, 1.4 and 1.5 done; guarded policy ingestion and the retrieval guard (parts of 1.6/1.7) done
+- **Status:** Day 1 in progress. Steps 1.1–1.6 done; the retrieval guard (part of 1.7) done; next: the Policy RAG `/search` API (rest of 1.7)
 
 ---
 
@@ -32,7 +32,7 @@ The POC is done when an adjuster can open a claim in the workbench, click **Anal
 | APIs | FastAPI |
 | UI | Next.js (App Router) + Tailwind |
 | Vector DB | ChromaDB, persisted locally |
-| Embeddings | Local sentence-transformers (`all-MiniLM-L6-v2`) |
+| Embeddings | Local `all-MiniLM-L6-v2` via Chroma's ONNX runtime (no PyTorch; model checked by SHA-256, cached in `~/.cache/chroma`) |
 | Data stores | SQLite (mock data, checkpoints, audit log) |
 | Evals and tracing | LangSmith (with input/output masking) |
 | Python tooling | `uv`, Python 3.11+ |
@@ -214,7 +214,7 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 - [x] Tests: seed counts and notes screening, no plain PII or member IDs in the DB or any response, tokens join with customer.db, PA found/not found, duplicate-check history (CLM-2026-1016 vs 0901), window and ordering, 401/404, every PATCH rule, fail closed
 - **Done when:** Swagger returns claims and their history, and a status `PATCH` works for an adjuster but is refused for the agent, for high-dollar claims without a senior adjuster, and for illegal transitions. ✅
 
-#### Step 1.6 — Policy RAG: guarded ingestion + embeddings (45 min) — guarded part ✅
+#### Step 1.6 — Policy RAG: guarded ingestion + embeddings (45 min) ✅
 - [x] `policy_rag.prepare`: guardrails run **before chunking, metadata and auth metadata** (see the flow in section 3):
   - source integrity (sha256 + PDF header vs manifest)
   - document-level injection scan → quarantine
@@ -224,13 +224,22 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 - [x] One chunk per numbered section → 136 chunks with citation `doc_id §section`, pages, version, effective/end dates, content + source hashes
 - [x] Auth metadata per chunk: tenant, allowed roles, classification (raised to `restricted` if PHI found), plan IDs, `contains_phi`, plus boolean `role_*`/`plan_*` flags for Chroma filters
 - [x] Report with counts and reasons only (`data/local/policy_ingest_report.json`)
-- [ ] `policy_rag/index.py`: embed `policy_chunks.jsonl` into Chroma (`data/local/chroma`) with local embeddings (`all-MiniLM-L6-v2`); upsert by chunk ID
-- **Done when:** ingestion prints the chunk count and rerunning it is idempotent.
+- [x] `policy_rag/index.py` (`uv run python -m policy_rag.index`): embeds `policy_chunks.jsonl` into Chroma (`data/local/chroma`), one collection per tenant (`policies__<tenant>`), cosine distance
+  - **Checked again before indexing:** text matches `content_sha256`, auth metadata complete, current `pipeline_version`, document not quarantined. Anything else is skipped and reported, never indexed.
+  - Embeds `embed_text` (title + section path + text) but stores the plain `text`, so the retrieval guard's hash check still holds
+  - **Synced to the chunk file:** new chunks added, changed chunks replaced (delete + add, because Chroma's `update` merges metadata and could keep an old access flag), unchanged ones left alone, missing ones removed (including a document quarantined on a later run)
+  - Collection records the embedding model; a model change rebuilds the collection instead of mixing vectors
+  - Local only: in-process Chroma, **telemetry off**; report `data/local/policy_index_report.json` (counts and reasons only)
+- [x] `PolicyIndex.search(query, ctx, k)`: query embedding + `chroma_where(ctx)` pre-filter, returns `RetrievedChunk`s for `RetrievalGuard`; fails closed (no clearance, unknown tenant → nothing)
+- [x] Tests: 136 indexed, re-run is a no-op, tampered/unlabelled/outdated/quarantined chunks skipped, removals, access-metadata replacement, model-change rebuild, telemetry off, Bronze never returns Gold/Silver EOC; real-model test for the expected sections
+- Measured with the real model: the expected section ranks first for prior auth MRI (`PRIOR-AUTH-LIST-2026 §2.1`), Bronze out-of-network (§4.2), timely filing (§7.2), duplicates (§7.3), PT limit (§5.6). A rough check using each scenario's one-line title as the only query found 50% of the answer key's citations in the top 5 (65% in the top 10). The agent will run targeted queries per rule; retrieval recall is measured properly in Step 3.6.
+- **Done when:** ingestion prints the chunk count and rerunning it is idempotent. ✅ (136 added, then 136 unchanged)
 
 #### Step 1.7 — Policy RAG: guarded search API (30 min) — guard ✅
 - [x] `RetrievalGuard` runs **after retrieval**: access re-check (tenant, role, clearance, PHI purpose, plan, date in effect), content-hash integrity, injection re-scan, PII re-scan; returns an audit record without text
 - [x] `chroma_where(ctx)` pre-filter equivalent to the access check
-- [ ] FastAPI `:8003` `POST /search {query, plan_id, service_date, k}` builds `AccessContext` from the caller's JWT (never from the LLM), queries Chroma with `chroma_where`, applies `RetrievalGuard`, returns `[{citation, doc_id, section, quote, page, score}]`
+- [ ] FastAPI `:8003` `POST /search {query, plan_id, service_date, k}` builds `AccessContext` from the caller's JWT (never from the LLM), queries Chroma with `chroma_where` (`PolicyIndex.search`), applies `RetrievalGuard`, returns `[{citation, doc_id, section, quote, page, score}]`
+  - **Decide:** `claims_agent` has no clearance and is not in any document's `allowed_roles`, so the agent's own token finds nothing (fail closed). The orchestrator should forward the reviewing human's JWT for `searchPolicy` (same as the status PATCH), or `claims_agent` gets an explicit clearance in `ROLE_CLEARANCE` and the manifest.
 - **Done when:** "prior authorization MRI" for `GOLD-PPO-2026` returns `PRIOR-AUTH-LIST-2026 §2.1` or `GOLD-PPO-EOC-2026 §7.4` first, and a Bronze query never returns a Gold or Silver EOC chunk.
 
 **Day 1 checkpoint:** all three services run, and their Swagger pages work.
@@ -395,6 +404,7 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 | Raw identifiers leak into traces | Tokenize before the LLM; enable LangSmith masking |
 | Running five processes locally is fiddly | Add a `scripts/dev.ps1` that starts all services (optional) |
 | PDF layout changes break heading/table detection | Font thresholds in `extract.py`; tests on the real PDFs; sha256 in the manifest forces a review of any changed PDF |
+| Dense retrieval misses a needed section (rough check: 50% of answer-key citations in the top 5 for a one-line query) | Targeted queries per rule in the agent prompt; retrieval recall eval in Step 3.6; add hybrid BM25 + vector or a reranker if recall is low |
 | Pattern-based PII/injection detection misses cases | Known-values detection for member PII; architecture does not rely on detection alone (read-only tools, human approval) |
 
 ---
