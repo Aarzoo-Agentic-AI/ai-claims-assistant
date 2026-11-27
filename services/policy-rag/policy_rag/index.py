@@ -230,6 +230,26 @@ class PolicyIndex:
             for i, d, m, dist in zip(res["ids"][0], res["documents"][0], res["metadatas"][0], res["distances"][0])
         ]
 
+    def get(self, chunk_id: str, ctx: AccessContext) -> RetrievedChunk | None:
+        """One chunk by ID (to show or verify a citation), with the same pre-filter as search."""
+        if ctx.clearance() < 0:
+            return None
+        try:
+            col = self._client.get_collection(collection_name(ctx.tenant_id), embedding_function=None)
+        except Exception:
+            return None
+        res = col.get(ids=[chunk_id], where=chroma_where(ctx), include=["documents", "metadatas"])
+        if not res["ids"]:
+            return None
+        return RetrievedChunk(id=res["ids"][0], text=res["documents"][0], metadata=res["metadatas"][0])
+
+    def stats(self, tenant_id: str) -> dict:
+        try:
+            col = self._client.get_collection(collection_name(tenant_id), embedding_function=None)
+        except Exception:
+            return {"chunks": 0, "embedding_model": None}
+        return {"chunks": col.count(), "embedding_model": (col.metadata or {}).get("embedding_model")}
+
 
 # --------------------------------------------------------------------------- #
 # CLI

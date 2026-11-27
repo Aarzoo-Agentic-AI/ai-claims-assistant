@@ -2105,21 +2105,25 @@ version = "0.1.0"
 source = { editable = "services/policy-rag" }
 dependencies = [
     { name = "chromadb" },
+    { name = "fastapi" },
     { name = "guardrails" },
     { name = "pymupdf" },
     { name = "python-dotenv" },
     { name = "sanitization" },
     { name = "tokenization" },
+    { name = "uvicorn" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "chromadb", specifier = ">=1.0" },
+    { name = "fastapi", specifier = ">=0.115" },
     { name = "guardrails", editable = "shared/guardrails" },
     { name = "pymupdf", specifier = ">=2.2" },
     { name = "python-dotenv", specifier = ">=1.2.4" },
     { name = "sanitization", editable = "shared/sanitization" },
     { name = "tokenization", editable = "shared/tokenization" },
+    { name = "uvicorn", specifier = ">=0.32" },
 ]
 
 [[package]]

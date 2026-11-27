@@ -14,6 +14,9 @@ CLASSIFICATION_LEVELS = {"public": 0, "internal": 1, "confidential": 2, "restric
 
 # Highest classification each role may read.
 ROLE_CLEARANCE = {
+    # The AI agent's own service identity: policy text only, never confidential,
+    # restricted or PHI-bearing chunks, whoever it is working for.
+    "claims_agent": "internal",
     "adjuster": "confidential",
     "senior_adjuster": "confidential",
     "clinical_reviewer": "restricted",

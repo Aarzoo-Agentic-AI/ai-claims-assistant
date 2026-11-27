@@ -4,7 +4,7 @@ A human-in-the-loop AI agent that helps adjusters review healthcare claims. It g
 
 - **Timebox:** 2–3 days, local only
 - **Data:** synthetic only, never real PHI
-- **Status:** Day 1 in progress. Steps 1.1–1.6 done; the retrieval guard (part of 1.7) done; next: the Policy RAG `/search` API (rest of 1.7)
+- **Status:** Day 1 done (Steps 1.1–1.7, checkpoint passed: all three services run together). Next: Day 2, Step 2.1
 
 ---
 
@@ -107,7 +107,7 @@ search ──► Chroma pre-filter (tenant, role, plan, classification) ──�
 |---|---|---|
 | `getClaim(claim_id)` | claims-api `GET /claims/{id}` | CPT/ICD-10 codes, modifiers, amounts, dates, member token, `high_dollar`; **provider** (specialty, NPI, in-network plans) and **prior auth** (found, codes, date range, status) included; notes with PII already tokenized + `notes_flags` (injection) |
 | `getCustomer(member_token, service_date)` | customer-api `GET /members/{token}` + `GET /members/{token}/eligibility?date=` | plan ID, eligibility window, eligible on the date of service (+ reason), deductible/OOP met and remaining, with **no** name, DOB, SSN, address or contact details |
-| `searchPolicy(query, plan_id, service_date)` | policy-rag `POST /search` | top 5 chunks that pass the retrieval guard, with `citation` (`doc_id §section`), `quote`, pages |
+| `searchPolicy(query, plan_id, service_date)` | policy-rag `POST /search` (agent's own `claims_agent` token + `X-On-Behalf-Of: <reviewer>`) | top 5 chunks that pass the retrieval guard, with `citation` (`doc_id §section`), `chunk_id`, `quote`, pages, and a `search_id`. The agent's clearance is `internal`: never confidential, restricted or PHI chunks |
 | `getClaimHistory(member_token, as_of, exclude)` | claims-api `GET /members/{token}/claims?as_of=&days=365&exclude=` | prior claims in the window ending on the date of service, max 50, with duplicate-check fields (DOS, CPT, modifiers, NPI, frequency code); no notes |
 | `generateRecommendation(...)` | orchestrator (local) | validated recommendation with status `PENDING_REVIEW` |
 
@@ -235,14 +235,20 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 - Measured with the real model: the expected section ranks first for prior auth MRI (`PRIOR-AUTH-LIST-2026 §2.1`), Bronze out-of-network (§4.2), timely filing (§7.2), duplicates (§7.3), PT limit (§5.6). A rough check using each scenario's one-line title as the only query found 50% of the answer key's citations in the top 5 (65% in the top 10). The agent will run targeted queries per rule; retrieval recall is measured properly in Step 3.6.
 - **Done when:** ingestion prints the chunk count and rerunning it is idempotent. ✅ (136 added, then 136 unchanged)
 
-#### Step 1.7 — Policy RAG: guarded search API (30 min) — guard ✅
+#### Step 1.7 — Policy RAG: guarded search API (30 min) ✅
 - [x] `RetrievalGuard` runs **after retrieval**: access re-check (tenant, role, clearance, PHI purpose, plan, date in effect), content-hash integrity, injection re-scan, PII re-scan; returns an audit record without text
 - [x] `chroma_where(ctx)` pre-filter equivalent to the access check
-- [ ] FastAPI `:8003` `POST /search {query, plan_id, service_date, k}` builds `AccessContext` from the caller's JWT (never from the LLM), queries Chroma with `chroma_where` (`PolicyIndex.search`), applies `RetrievalGuard`, returns `[{citation, doc_id, section, quote, page, score}]`
-  - **Decide:** `claims_agent` has no clearance and is not in any document's `allowed_roles`, so the agent's own token finds nothing (fail closed). The orchestrator should forward the reviewing human's JWT for `searchPolicy` (same as the status PATCH), or `claims_agent` gets an explicit clearance in `ROLE_CLEARANCE` and the manifest.
-- **Done when:** "prior authorization MRI" for `GOLD-PPO-2026` returns `PRIOR-AUTH-LIST-2026 §2.1` or `GOLD-PPO-EOC-2026 §7.4` first, and a Bronze query never returns a Gold or Silver EOC chunk.
+- [x] **Agent access decided:** `claims_agent` has its own clearance, `internal` (`ROLE_CLEARANCE`), and is in every document's `allowed_roles` in the manifest. The agent reads public and internal policy text with its own identity, as it does for the other two services, and never gets confidential, restricted or PHI chunks, whoever it works for. The orchestrator sends `X-On-Behalf-Of: <reviewer>` for the audit trail only (grants nothing).
+- [x] FastAPI `:8003` (`policy_rag.main:app`):
+  - `POST /search {query, plan_id, service_date, k}`: `AccessContext` from the JWT and config (tenant), never from the body; `plan_id`/`service_date` can only narrow results. Query limited to 500 chars, PII redacted before it is embedded or logged, injection scan recorded. `PolicyIndex.search` (pre-filter) → `RetrievalGuard` → top `k` (max 10) as `[{citation, chunk_id, doc_id, section, section_title, quote, pages, effective_date, score}]` + `search_id` + blocked count
+  - `GET /chunks/{chunk_id}`: one cited section through the same filter and guard (workbench display, citation checks); not found and not allowed are the same 404
+  - `GET /health`: chunk count and embedding model
+  - Every search and lookup audited (actor, roles, on-behalf-of, query hash, returned IDs, blocked IDs with reasons; never the query text); fail closed (503)
+  - Won't start without an index, or with an index built by a different embedding model
+- [x] Tests: done-when criteria with the real model; planted injected, confidential and PHI chunks; a chunk tampered inside Chroma blocked as `integrity_check_failed`; service date outside the policy year; request limits (no tenant/roles in the body); audit without query text or PII; fail closed
+- **Done when:** "prior authorization MRI" for `GOLD-PPO-2026` returns `PRIOR-AUTH-LIST-2026 §2.1` or `GOLD-PPO-EOC-2026 §7.4` first, and a Bronze query never returns a Gold or Silver EOC chunk. ✅
 
-**Day 1 checkpoint:** all three services run, and their Swagger pages work.
+**Day 1 checkpoint:** all three services run, and their Swagger pages work. ✅ Verified with a fresh build (seed, prepare, index) and an agent-style flow on CLM-2026-1012: claims-api (no PA) → customer-api (Bronze) → policy-rag (`PRIOR-AUTH-LIST-2026 §2.1` first), all with the `claims_agent` token.
 
 ---
 
@@ -274,7 +280,7 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 
 #### Step 2.5 — Guardrail nodes (60 min)
 - [ ] `phi_guard_in`: wraps claim notes with `wrap_untrusted()`, flags injection with `scan_injection()`, runs `shared/sanitization` (token mode, with the member's known name/address added via `add_known_values`). Presidio is optional.
-- [ ] `validate_output`: checks the schema, checks that each cited `doc_id`/`section` was actually returned by `searchPolicy` in this run, and scans for PHI; on failure it retries the agent up to 2 times
+- [ ] `validate_output`: checks the schema, checks that each cited `chunk_id`/citation was actually returned by `searchPolicy` in this run (by `search_id`), and scans for PHI; on failure it retries the agent up to 2 times
 - [ ] `policy_rules`: applies the deterministic escalation rules from section 4
 - **Done when:** CLM-2026-1028 (injection) is **not** approved and is flagged, CLM-2026-1031's name/SSN/phone/DOB never reach the LLM or LangSmith, and a fake citation becomes `ESCALATE`.
 
@@ -366,7 +372,7 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 | PHI detection in and out | `phi_guard_in`, `validate_output` | OWASP LLM02, NIST AI 600-1 |
 | Prompt injection defense | `shared/guardrails` scan + `<untrusted_data>` wrapping, read-only tools | OWASP LLM01, LLM06 |
 | Guarded document ingestion | `policy_rag.prepare`: integrity, injection quarantine, PII tokenized before chunking, final re-scan | HIPAA §164.312(c) integrity, OWASP LLM01/LLM02/LLM03 (supply chain) |
-| Access control on retrieved knowledge | Auth metadata per chunk; Chroma pre-filter + `RetrievalGuard` post-check | HIPAA §164.312(a), minimum necessary, NIST AC-3/AC-6 |
+| Access control on retrieved knowledge | Auth metadata per chunk; Chroma pre-filter + `RetrievalGuard` post-check; agent limited to `internal` clearance; searches audited | HIPAA §164.312(a), minimum necessary, NIST AC-3/AC-6 |
 | Retrieval integrity | `content_sha256` checked on every result | NIST SI-7 |
 | Role-based access | JWT roles (`guardrails.auth`) checked per route on every service | HIPAA §164.312(a), §164.312(d), NIST AC-3, IA-2 |
 | No plain PII at rest in the mock APIs | `customer.db` stores vault tokens only; values encrypted in the vault | HIPAA §164.312(a)(2)(iv), NIST SC-28 |

@@ -1,6 +1,6 @@
 # policy-rag
 
-Guarded ingestion of policy PDFs into citable chunks, and guarded retrieval for the agent's `searchPolicy` tool. FastAPI on port 8003 (Step 1.7).
+Guarded ingestion of policy PDFs into citable chunks, and guarded retrieval for the agent's `searchPolicy` tool. FastAPI on port 8003.
 
 ## Ingestion pipeline (guardrails first)
 
@@ -84,6 +84,54 @@ indexed 136 chunks (136 added, 0 replaced, 0 unchanged, 0 removed, 0 skipped) wi
 
 `PolicyIndex.search(query, ctx, k)` embeds the query, applies `chroma_where(ctx)` as a pre-filter, fetches `3 × k` (the guard may drop more) and returns `RetrievedChunk`s with `score = 1 − cosine distance`. It returns nothing for a caller with no clearance or an unknown tenant. The `/search` API (Step 1.7) passes these results through `RetrievalGuard`.
 
+## Search API (port 8003)
+
+```powershell
+uv run uvicorn policy_rag.main:app --port 8003 --reload    # needs the index (prepare + index) and JWT_SECRET
+uv run python scripts/dev_token.py agent claims_agent      # paste into Swagger "Authorize": http://localhost:8003/docs
+```
+
+| Endpoint | Roles | Returns |
+|---|---|---|
+| `GET /health` | none | status, chunk count, embedding model |
+| `POST /search` | `claims_agent`, `adjuster`, `senior_adjuster`, `clinical_reviewer`, `auditor` | guarded results + `search_id` + `blocked` count |
+| `GET /chunks/{chunk_id}?plan_id=&service_date=` | same | one cited section through the same filter and guard; 404 if not found **or** not allowed |
+
+```json
+POST /search   (headers: Authorization: Bearer <claims_agent JWT>, X-On-Behalf-Of: alice)
+{"query": "prior authorization advanced imaging MRI", "plan_id": "BRONZE-EPO-2026", "service_date": "2026-10-20", "k": 5}
+
+{"search_id": "6f1c…", "blocked": 0, "query_pii_redacted": 0,
+ "results": [{"citation": "PRIOR-AUTH-LIST-2026 §2.1", "chunk_id": "PRIOR-AUTH-LIST-2026::2.1::0",
+              "doc_id": "PRIOR-AUTH-LIST-2026", "doc_type": "PA_LIST", "section": "2.1",
+              "section_title": "Advanced Imaging",
+              "quote": "All non-emergency outpatient advanced imaging requires PA. …",
+              "page_start": 2, "page_end": 2, "effective_date": "2026-01-01", "end_date": "2026-12-31",
+              "score": 0.63}, …]}
+```
+
+**Who may see what:**
+- **From the login token and config:** user, roles, clearance and tenant. The body can't set them; extra fields are rejected.
+- **From the body, which the LLM writes:** `plan_id` and `service_date`. They can only narrow the results.
+
+| Role | Clearance | Can read |
+|---|---|---|
+| `claims_agent` (the AI agent) | `internal` | public and internal policy text, **never** confidential, restricted or PHI chunks |
+| `adjuster`, `senior_adjuster` | `confidential` | up to confidential |
+| `clinical_reviewer`, `auditor` | `restricted` | everything, PHI chunks with a PHI purpose |
+
+**Request guardrails:**
+- **Query limits:** 2–500 characters, and `k` at most 10.
+- **PII in the query** is redacted before it's embedded or logged (`query_pii_redacted` in the response).
+- **Injection** in the query is detected and recorded in the audit log. A query can't change what's accessible, so it isn't blocked.
+- **`X-On-Behalf-Of`:** the reviewer the agent works for. It's audited only and grants nothing.
+
+**Audit** (`data/local/audit/policy_rag.jsonl`), fail closed:
+- each search records the search ID, actor, roles, on-behalf-of, query SHA-256 and length (never the text), plan, date, returned IDs, and blocked IDs with reasons
+- if the record can't be written, nothing is returned (503)
+
+**Startup checks:** the service won't start if the tenant's index is missing or was built with a different embedding model.
+
 ## Retrieval guard (after the vector search)
 
 `RetrievalGuard.apply(results, AccessContext)` runs on every search result before anything reaches the LLM:
@@ -104,6 +152,7 @@ The access rules are applied twice:
 ## Tests
 
 `uv run pytest services/policy-rag` covers:
+- the search API: PLAN.md done-when with the real model; planted injected, confidential and PHI chunks; a chunk tampered inside Chroma; service date outside the policy year; request limits; audit without query text or PII; fail closed; startup checks
 - indexing: re-run is a no-op; tampered, unlabelled, outdated or quarantined chunks are skipped; removed chunks leave the index; changed access metadata fully replaces the old; a model change rebuilds; telemetry is off
 - search: Bronze never returns Gold/Silver EOC chunks, every result passes `check_access`, and fail-closed contexts return nothing. A real-model test checks that the expected sections rank first (skipped if the model isn't downloaded)
 - ingestion of the real PDFs, including table quality and citation chunks

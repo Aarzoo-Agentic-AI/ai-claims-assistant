@@ -7,7 +7,7 @@
 | File | What | Made by |
 |---|---|---|
 | `policies/*.pdf` | 3 plan EOCs (Gold PPO, Silver PPO, Bronze EPO), medical policy MP-RAD-001, prior-auth list | Supplied by the project owner; fictitious "Mock Healthcare Insurance Test Company" |
-| `policies/manifest.json` | Per document: doc ID, type, plans, classification, allowed roles, sha256 | Hand-maintained. Update the hash only after reviewing a changed PDF, or ingestion quarantines it |
+| `policies/manifest.json` | Per document: doc ID, type, plans, classification, allowed roles (incl. `claims_agent`, the AI agent, which has `internal` clearance), sha256 | Hand-maintained. Update the hash only after reviewing a changed PDF, or ingestion quarantines it |
 | `members.json` | 12 members (4 per plan) with synthetic PII: names, DOB, SSN (9xx range), address, phone (555-01xx), email (example.com) | `scripts/generate_seed.py` |
 | `providers.json` | 10 fictitious providers with valid-format NPIs and network status per plan | generator |
 | `prior_auths.json` | 9 prior authorizations (codes + date ranges) | generator |

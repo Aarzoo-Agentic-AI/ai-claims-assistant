@@ -175,7 +175,7 @@ def test_every_result_passes_the_access_check(index):
     "c",
     [
         ctx(),                                        # no roles
-        ctx("claims_agent"),                          # service role has no clearance of its own (see Step 1.7)
+        ctx("auditor", purpose="marketing", plan="NONE"),  # plan filter matches nothing
         ctx("adjuster", tenant="another-tenant"),     # unknown tenant
         ctx("adjuster", plan="PLATINUM-HMO-2026"),    # plan with no documents
     ],

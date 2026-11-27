@@ -72,9 +72,10 @@ claims.db:   10 providers, 9 prior_auths, 49 claims, 1 notes_injection_flagged, 
 ```powershell
 uv run uvicorn claims_api.main:app   --port 8001 --reload   # Claims API
 uv run uvicorn customer_api.main:app --port 8002 --reload   # Customer API
+uv run uvicorn policy_rag.main:app   --port 8003 --reload   # Policy RAG search (needs the index from step 2)
 ```
 
-Policy RAG (:8003) and the orchestrator (:8000) are added in later steps (see [PLAN.md](PLAN.md)).
+The orchestrator (:8000) and workbench (:3000) are added on Days 2–3 (see [PLAN.md](PLAN.md)).
 
 ### 4. Get a login token and a member token
 
@@ -97,7 +98,7 @@ uv run python scripts/member_tokens.py M-100008   # one member
 
 ### 5. Call the APIs
 
-1. Open Swagger: Claims API at http://localhost:8001/docs, Customer API at http://localhost:8002/docs.
+1. Open Swagger: Claims API at http://localhost:8001/docs, Customer API at http://localhost:8002/docs, Policy RAG at http://localhost:8003/docs.
 2. Click **Authorize** and paste the login token (without the `Bearer` prefix).
 3. Try these:
 
@@ -115,6 +116,16 @@ uv run python scripts/member_tokens.py M-100008   # one member
 | `PATCH /claims/CLM-2026-1029/status` ($48,000) | `adjuster` → `403`, `senior_adjuster` → `200` | high-dollar needs a senior adjuster |
 
 Decisions change `claims.db`. Re-run `seed_db.py` to reset the queue.
+
+**Policy RAG (:8003)**
+
+| Request | Token role | Expect |
+|---|---|---|
+| `POST /search` body `{"query":"prior authorization MRI","plan_id":"GOLD-PPO-2026","k":5}` | `claims_agent` | `PRIOR-AUTH-LIST-2026 §2.1` or `GOLD-PPO-EOC-2026 §7.4` first |
+| `POST /search` body `{"query":"out-of-network providers","plan_id":"BRONZE-EPO-2026"}` | `claims_agent` | Bronze EOC §4.2 first; never a Gold or Silver EOC chunk |
+| same search with `"service_date":"2025-06-01"` | `claims_agent` | no results: the 2026 policies weren't in effect |
+| `GET /chunks/MP-RAD-001::4.1::0` | `claims_agent` | the cited section (one study per 12 months) |
+| `POST /search` body `{"query":"timely filing","tenant_id":"other"}` | any | `422`: the tenant comes from config, never the request |
 
 **Customer API (:8002)**
 
@@ -138,7 +149,7 @@ curl.exe -X PATCH -H "Authorization: Bearer $adj" -H "Content-Type: application/
   -d '{\"decision\":\"APPROVED\",\"reason\":\"Meets policy.\"}' http://localhost:8001/claims/CLM-2026-1001/status
 ```
 
-Audit logs: `data/local/audit/claims_api.jsonl` and `customer_api.jsonl` (one JSON line per read or decision, never PII values).
+Audit logs: `data/local/audit/claims_api.jsonl`, `customer_api.jsonl` and `policy_rag.jsonl` (one JSON line per read or decision, never PII values).
 
 ### 6. Look at or reset the local databases
 
@@ -173,6 +184,7 @@ uv run python -m policy_rag.prepare; uv run python -m policy_rag.index
 | `JWT_SECRET must be set to at least 32 characters` | Add or lengthen it in `.env` (step 1) |
 | `customer.db not found` / `claims.db not found` | Run `seed_db.py` (step 2) |
 | `policy_chunks.jsonl … not found. Run: uv run python -m policy_rag.prepare` | Run `prepare` before `index` (step 2) |
+| Policy RAG won't start: `no policy index for tenant …` | Run `policy_rag.prepare` then `policy_rag.index` (step 2) |
 | `index … skipped <id>: integrity_check_failed` | The chunk file was edited after ingestion; re-run `policy_rag.prepare` |
 | `403 high-dollar claim: a senior adjuster must decide` | Use a `senior_adjuster` token for claims over $10,000 |
 | `409 cannot change status from APPROVED to …` | Decisions are final; re-run `seed_db.py` to reset the queue |
