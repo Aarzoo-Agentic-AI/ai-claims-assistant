@@ -16,10 +16,10 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Res
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from guardrails import AuthError, Principal, verify_token
+from guardrails.audit import AuditError, AuditLog
 from guardrails.auth import jwt_secret
 from tokenization import TokenVault, TokenVaultError
 
-from .audit import AuditError, AuditLog
 from .config import Settings
 from .db import MemberStore, connect_readonly
 from .models import Address, Eligibility, Health, MemberContact, MemberSummary

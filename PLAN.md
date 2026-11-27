@@ -4,7 +4,7 @@ A human-in-the-loop AI agent that helps adjusters review healthcare claims. It g
 
 - **Timebox:** 2–3 days, local only
 - **Data:** synthetic only, never real PHI
-- **Status:** Day 1 in progress. Steps 1.1, 1.2, 1.3 and 1.4 done; guarded policy ingestion and the retrieval guard (parts of 1.6/1.7) done
+- **Status:** Day 1 in progress. Steps 1.1, 1.2, 1.3, 1.4 and 1.5 done; guarded policy ingestion and the retrieval guard (parts of 1.6/1.7) done
 
 ---
 
@@ -105,10 +105,10 @@ search ──► Chroma pre-filter (tenant, role, plan, classification) ──�
 
 | Tool | Calls | Returns (minimum necessary) |
 |---|---|---|
-| `getClaim(claim_id)` | claims-api `GET /claims/{id}` | CPT/ICD-10 codes, amounts, dates, provider, member token |
+| `getClaim(claim_id)` | claims-api `GET /claims/{id}` | CPT/ICD-10 codes, modifiers, amounts, dates, member token, `high_dollar`; **provider** (specialty, NPI, in-network plans) and **prior auth** (found, codes, date range, status) included; notes with PII already tokenized + `notes_flags` (injection) |
 | `getCustomer(member_token, service_date)` | customer-api `GET /members/{token}` + `GET /members/{token}/eligibility?date=` | plan ID, eligibility window, eligible on the date of service (+ reason), deductible/OOP met and remaining, with **no** name, DOB, SSN, address or contact details |
 | `searchPolicy(query, plan_id, service_date)` | policy-rag `POST /search` | top 5 chunks that pass the retrieval guard, with `citation` (`doc_id §section`), `quote`, pages |
-| `getClaimHistory(member_token)` | claims-api `GET /members/{token}/claims` | prior claims within 365 days, max 50 |
+| `getClaimHistory(member_token, as_of, exclude)` | claims-api `GET /members/{token}/claims?as_of=&days=365&exclude=` | prior claims in the window ending on the date of service, max 50, with duplicate-check fields (DOS, CPT, modifiers, NPI, frequency code); no notes |
 | `generateRecommendation(...)` | orchestrator (local) | validated recommendation with status `PENDING_REVIEW` |
 
 All tools are **read-only**, except `generateRecommendation`, which can only write a pending recommendation. The agent can never change claim status.
@@ -200,15 +200,19 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 - [x] Tests: no PII in the DB or in any agent-route response (sanitizer with every member's real values as known values); eligibility around M-100008's termination; 401/403/404; purpose rules; audit records hold no PII; fail closed
 - **Done when:** Swagger at `http://localhost:8002/docs` returns a member **without** name, SSN or address. ✅
 
-#### Step 1.5 — Claims API (45 min)
-- [ ] Seed claims into `data/local/claims.db` (extend `scripts/seed_db.py`), with `member_id` replaced by the same `MBR-` token as customer-api
-- [ ] Package `claims_api`; JWT roles via `guardrails.auth`, same pattern as customer-api
-- [ ] FastAPI `:8001`:
-  - `GET /claims?status=`
-  - `GET /claims/{id}`
-  - `GET /members/{token}/claims?days=365`
-  - `PATCH /claims/{id}/status`, which requires an `X-Human-Decision` header containing a reviewer ID; the agent never calls it
-- **Done when:** Swagger returns claims and their history, and the status `PATCH` fails without a reviewer.
+#### Step 1.5 — Claims API (45 min) ✅
+- [x] `scripts/seed_db.py` also builds `data/local/claims.db` (claims, providers, prior auths, `status_history`). `member_id` becomes the same `MBR-` token as customer-api, so the two join on it. The answer key is never loaded.
+- [x] Claim notes are untrusted: PII is tokenized at intake (patterns + every member's known values), and the notes are scanned for injection. The result is stored as `notes_flags`; the text is kept so the orchestrator can wrap it and escalate. Seed result: CLM-2026-1028 flagged, CLM-2026-1031 tokenized (5 values).
+- [x] Package `claims_api` (`claims_api.main:app`); JWT roles via `guardrails.auth`; audit via `guardrails.audit` (moved there from customer-api, shared by both)
+- [x] FastAPI `:8001`:
+  - `GET /claims?status=&limit=`: work queue, no notes or diagnoses
+  - `GET /claims/{id}`: includes provider and prior-auth details (keeps the agent at 5 tools); PA not on file → `found: false`; another member's PA → `member_matches: false` without details
+  - `GET /members/{token}/claims?as_of=&days=365&exclude=`: history window ending on the date of service, max 50
+  - `PATCH /claims/{id}/status` `{decision, reason, recommendation_id}`: **the reviewer is the JWT subject** (not a header or body field). `claims_agent` → 403. Over $10,000 needs `senior_adjuster` → 403. Only SUBMITTED → APPROVED/DENIED/PENDED and PENDED → APPROVED/DENIED (409 otherwise, including concurrent changes). Reason stored with PII redacted. Every attempt is audited; if the audit write fails the change is rolled back (503).
+  - `GET /health`
+- [x] Reads of claims are audited too (claims hold PHI); fail closed
+- [x] Tests: seed counts and notes screening, no plain PII or member IDs in the DB or any response, tokens join with customer.db, PA found/not found, duplicate-check history (CLM-2026-1016 vs 0901), window and ordering, 401/404, every PATCH rule, fail closed
+- **Done when:** Swagger returns claims and their history, and a status `PATCH` works for an adjuster but is refused for the agent, for high-dollar claims without a senior adjuster, and for illegal transitions. ✅
 
 #### Step 1.6 — Policy RAG: guarded ingestion + embeddings (45 min) — guarded part ✅
 - [x] `policy_rag.prepare`: guardrails run **before chunking, metadata and auth metadata** (see the flow in section 3):
@@ -267,11 +271,11 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 
 #### Step 2.6 — Human in the loop (45 min)
 - [ ] `human_review` node calls `interrupt()`, with `SqliteSaver` as the checkpointer (`data/local/checkpoints.db`)
-- [ ] `finalize` node: only after the human decides, it calls claims-api `PATCH /claims/{id}/status` with the reviewer ID
+- [ ] `finalize` node: only after the human decides, it calls claims-api `PATCH /claims/{id}/status` **forwarding the reviewer's own JWT** (the agent's `claims_agent` token is refused by design); high-dollar claims need a `senior_adjuster` reviewer
 - **Done when:** a run pauses, resuming it with `Command(resume={"action":"APPROVE","reviewer":"u1","reason":"ok"})` updates the claim, and nothing changes without resuming.
 
 #### Step 2.7 — Audit log (30 min)
-- [ ] `shared/guardrails/audit.py` keeps an append-only SQLite table:
+- [ ] `shared/guardrails/audit.py` (today: POC JSONL `AuditLog`, used by customer-api and claims-api) becomes an append-only SQLite table:
   - fields: `ts, user, role, claim_id, action, tools_called, phi_fields_accessed, model, prompt_version, langsmith_run_id, decision, prev_hash, hash`
   - `prev_hash`/`hash` form a hash chain (each row hashes the previous one)
 - [ ] `verify_chain()` function
@@ -359,7 +363,8 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 | No plain PII at rest in the mock APIs | `customer.db` stores vault tokens only; values encrypted in the vault | HIPAA §164.312(a)(2)(iv), NIST SC-28 |
 | Purpose of use + fail-closed audit on PII reads | customer-api `/pii` | HIPAA §164.502(b), §164.312(b), NIST AU-2 |
 | Audit trail (hash chain) | `shared/guardrails/audit.py` | HIPAA §164.312(b), NIST AU |
-| Human approval required | LangGraph `interrupt()`, status PATCH needs a reviewer | NIST AI RMF (Manage), state AI-in-insurance laws |
+| Human approval required | LangGraph `interrupt()`; claims-api status PATCH accepts only human reviewer roles (never `claims_agent`), senior adjuster over $10,000, allowed transitions only | NIST AI RMF (Manage), state AI-in-insurance laws |
+| Untrusted claim notes | PII tokenized and injection scanned at intake (claims-api seed); `notes_flags` on every claim | OWASP LLM01/LLM02, HIPAA minimum necessary |
 | Trace masking | LangSmith hide/anonymize settings | HIPAA, vendor risk |
 | Secrets | `.env` gitignored, `.env.example` only | NIST IA |
 | Model governance | `prompt_version` + `model` on every record, model card | NIST AI RMF (Govern, Map) |

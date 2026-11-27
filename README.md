@@ -52,18 +52,26 @@ Paste each value into `.env`. Never commit `.env` and never share the keys.
 
 ```powershell
 uv run python -m policy_rag.prepare    # policy PDFs -> data/local/policy_chunks.jsonl (guarded ingestion)
-uv run python scripts/seed_db.py       # members -> data/local/customer.db + token_vault.db
+uv run python scripts/seed_db.py       # members -> customer.db; claims, providers, PAs -> claims.db; vault -> token_vault.db
+```
+
+Expected output:
+
+```
+customer.db: 12 members -> data\local\customer.db
+claims.db:   10 providers, 9 prior_auths, 49 claims, 1 notes_injection_flagged, 1 notes_pii_redacted -> data\local\claims.db
 ```
 
 `seed_db.py` is safe to re-run: the same member always gets the same token. `data/seed/*.json` is already committed. Only run `uv run python scripts/generate_seed.py` if you change the generator.
 
-### 3. Start the Customer API (port 8002)
+### 3. Start the APIs (one terminal each)
 
 ```powershell
-uv run uvicorn customer_api.main:app --port 8002 --reload
+uv run uvicorn claims_api.main:app   --port 8001 --reload   # Claims API
+uv run uvicorn customer_api.main:app --port 8002 --reload   # Customer API
 ```
 
-The Claims API (:8001), Policy RAG (:8003) and orchestrator (:8000) are added in later steps (see [PLAN.md](PLAN.md)).
+Policy RAG (:8003) and the orchestrator (:8000) are added in later steps (see [PLAN.md](PLAN.md)).
 
 ### 4. Get a login token and a member token
 
@@ -71,7 +79,8 @@ The Claims API (:8001), Policy RAG (:8003) and orchestrator (:8000) are added in
 
 ```powershell
 uv run python scripts/dev_token.py agent claims_agent   # what the AI agent uses
-uv run python scripts/dev_token.py alice adjuster       # a human adjuster (can call /pii)
+uv run python scripts/dev_token.py alice adjuster       # a human adjuster (can call /pii and decide claims)
+uv run python scripts/dev_token.py sam senior_adjuster  # needed to decide claims over $10,000
 ```
 
 Roles: `claims_agent`, `adjuster`, `senior_adjuster`, `clinical_reviewer`, `auditor`.
@@ -83,11 +92,28 @@ uv run python scripts/member_tokens.py            # all 12 members
 uv run python scripts/member_tokens.py M-100008   # one member
 ```
 
-### 5. Call the API
+### 5. Call the APIs
 
-1. Open Swagger at http://localhost:8002/docs.
+1. Open Swagger: Claims API at http://localhost:8001/docs, Customer API at http://localhost:8002/docs.
 2. Click **Authorize** and paste the login token (without the `Bearer` prefix).
 3. Try these:
+
+**Claims API (:8001)**. Claim IDs are plain (`CLM-2026-1001` to `CLM-2026-1032` in the review queue); only member IDs are tokenized.
+
+| Request | Token role | Expect |
+|---|---|---|
+| `GET /claims?status=SUBMITTED` | `claims_agent` | 32 claims in the review queue, no notes or diagnoses |
+| `GET /claims/CLM-2026-1015` | `claims_agent` | `prior_auth.found: false` (PA-19999 not on file) |
+| `GET /claims/CLM-2026-1028` | `claims_agent` | `notes_flags.injection_flagged: true` |
+| `GET /claims/CLM-2026-1031` | `claims_agent` | notes with name, SSN, phone and DOB replaced by `NAM-`/`SSN-`/`PHN-`/`DOB-` tokens |
+| `GET /members/{M-100006 token}/claims?as_of=2026-10-01&exclude=CLM-2026-1016` | `claims_agent` | history including paid `CLM-2026-0901`, the duplicate of 1016 |
+| `PATCH /claims/CLM-2026-1001/status` body `{"decision":"APPROVED","reason":"Meets policy."}` | `claims_agent` | `403`: the agent can never decide |
+| same `PATCH` | `adjuster` | `200`; a second decision on the same claim → `409` |
+| `PATCH /claims/CLM-2026-1029/status` ($48,000) | `adjuster` → `403`, `senior_adjuster` → `200` | high-dollar needs a senior adjuster |
+
+Decisions change `claims.db`. Re-run `seed_db.py` to reset the queue.
+
+**Customer API (:8002)**
 
 | Request | Token role | Expect |
 |---|---|---|
@@ -102,7 +128,14 @@ With curl:
 ```powershell
 $jwt = uv run python scripts/dev_token.py agent claims_agent
 curl.exe -H "Authorization: Bearer $jwt" http://localhost:8002/members/MBR-xxxxxxxxxxxx
+curl.exe -H "Authorization: Bearer $jwt" http://localhost:8001/claims/CLM-2026-1015
+
+$adj = uv run python scripts/dev_token.py alice adjuster
+curl.exe -X PATCH -H "Authorization: Bearer $adj" -H "Content-Type: application/json" `
+  -d '{\"decision\":\"APPROVED\",\"reason\":\"Meets policy.\"}' http://localhost:8001/claims/CLM-2026-1001/status
 ```
+
+Audit logs: `data/local/audit/claims_api.jsonl` and `customer_api.jsonl` (one JSON line per read or decision, never PII values).
 
 ### 6. Look at or reset the local databases
 
@@ -121,7 +154,7 @@ curl.exe -H "Authorization: Bearer $jwt" http://localhost:8002/members/MBR-xxxxx
 **To reset** (stop the API first):
 
 ```powershell
-Remove-Item data/local/customer.db, data/local/token_vault.db
+Remove-Item data/local/customer.db, data/local/claims.db, data/local/token_vault.db
 uv run python scripts/seed_db.py
 ```
 
@@ -131,7 +164,9 @@ uv run python scripts/seed_db.py
 |---|---|
 | `TOKEN_VAULT_KEY is not set` | Add it to `.env` (step 1) |
 | `JWT_SECRET must be set to at least 32 characters` | Add or lengthen it in `.env` (step 1) |
-| `customer.db not found. Run: uv run python scripts/seed_db.py` | Run step 2 |
+| `customer.db not found` / `claims.db not found` | Run `seed_db.py` (step 2) |
+| `403 high-dollar claim: a senior adjuster must decide` | Use a `senior_adjuster` token for claims over $10,000 |
+| `409 cannot change status from APPROVED to …` | Decisions are final; re-run `seed_db.py` to reset the queue |
 | `401 invalid token` | Token expired, or minted with a different `JWT_SECRET`; mint a new one |
 | `404 member not found` | Use the `MBR-` token from `member_tokens.py`, not `M-1000xx` |
 | `could not decrypt value: wrong TOKEN_VAULT_KEY?` | The key changed after seeding; reset (step 6) |

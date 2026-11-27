@@ -23,6 +23,7 @@ name = "ai-claims-assistant"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "claims-api" },
     { name = "customer-api" },
     { name = "guardrails" },
     { name = "policy-rag" },
@@ -39,6 +40,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "claims-api", editable = "services/claims-api" },
     { name = "customer-api", editable = "services/customer-api" },
     { name = "guardrails", editable = "shared/guardrails" },
     { name = "policy-rag", editable = "services/policy-rag" },
@@ -194,7 +196,25 @@ wheels = [
 [[package]]
 name = "claims-api"
 version = "0.1.0"
-source = { virtual = "services/claims-api" }
+source = { editable = "services/claims-api" }
+dependencies = [
+    { name = "fastapi" },
+    { name = "guardrails" },
+    { name = "python-dotenv" },
+    { name = "sanitization" },
+    { name = "tokenization" },
+    { name = "uvicorn" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "fastapi", specifier = ">=0.115" },
+    { name = "guardrails", editable = "shared/guardrails" },
+    { name = "python-dotenv", specifier = ">=1.2.4" },
+    { name = "sanitization", editable = "shared/sanitization" },
+    { name = "tokenization", editable = "shared/tokenization" },
+    { name = "uvicorn", specifier = ">=0.32" },
+]
 
 [[package]]
 name = "click"

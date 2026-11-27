@@ -1,7 +1,8 @@
-"""Append-only JSONL audit log for PII access. Records never contain PII values.
+"""POC append-only JSONL audit log. Records never contain PII values.
 
-Fail closed: if a record can't be written, the caller must not return PII.
-The hash-chained, tamper-evident audit service is Step 2.7.
+Fail closed: if a record can't be written, the caller must not return PII or
+change data. Used by every service. Step 2.7 adds the hash chain (tamper
+evidence) and the audit read API.
 """
 
 from __future__ import annotations

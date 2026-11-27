@@ -6,8 +6,8 @@ Shared controls used across the pipeline. PII/PHI detection lives in [../sanitiz
 |---|---|---|
 | `injection.py` | ✅ POC | Prompt-injection detection and untrusted-data wrapping |
 | `auth.py` | ✅ POC | Dev JWTs: mint (`scripts/dev_token.py`) and verify; `Principal` with roles |
+| `audit.py` | ✅ POC (JSONL) | `AuditLog.record(event, **fields)`: append-only JSONL with fsync. Raises `AuditError` on failure so callers fail closed. Used by customer-api and claims-api. Step 2.7 adds the hash chain and `verify_chain()` |
 | RBAC | Step 2.8 | Central role/tool matrix (services check roles per route today) |
-| Audit log | Step 2.7 | Append-only, hash-chained audit trail |
 
 ## Prompt-injection detection (POC)
 
