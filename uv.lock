@@ -2395,6 +2395,7 @@ version = "0.1.0"
 source = { editable = "orchestrator" }
 dependencies = [
     { name = "guardrails" },
+    { name = "httpx" },
     { name = "langchain" },
     { name = "langchain-anthropic" },
     { name = "langchain-groq" },
@@ -2408,6 +2409,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "guardrails", editable = "shared/guardrails" },
+    { name = "httpx", specifier = ">=0.28" },
     { name = "langchain", specifier = ">=1.5.2" },
     { name = "langchain-anthropic", specifier = ">=1.7.13" },
     { name = "langchain-groq", specifier = ">=1.2.1" },

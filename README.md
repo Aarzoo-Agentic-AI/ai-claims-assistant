@@ -87,6 +87,16 @@ uv run python scripts/llm_smoke.py
 
 It prints Groq's reply, and shows that a message containing a fake SSN is **blocked before sending**. With LangSmith configured, the run appears in the `ai-claims-assistant` project with PII redacted. See [orchestrator/README.md](orchestrator/README.md).
 
+### 3c. Check the agent tools (Day 2)
+
+With the three services running (step 3):
+
+```powershell
+uv run python scripts/tools_smoke.py CLM-2026-1012 --query "MRI prior authorization"
+```
+
+It calls `getClaim`, `getCustomer`, `getClaimHistory` and `searchPolicy` the way the agent will (no LLM) and prints what each returns: no prior auth on file, Bronze plan, eligible, no history, and `PRIOR-AUTH-LIST-2026 §2.1` first. Try `CLM-2026-1028` to see injected notes flagged and wrapped as untrusted data.
+
 ### 4. Get a login token and a member token
 
 **Login token (JWT).** Valid for 60 minutes; add `--ttl 480` for longer.

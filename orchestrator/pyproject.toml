@@ -9,6 +9,7 @@ dependencies = [
     "langchain-groq>=1.2.1",
     "langchain-openai>=1.8.5",
     "langgraph>=1.2.24",
+    "httpx>=0.28",
     "langsmith>=0.16.2",
     "python-dotenv>=1.2.4",
     "guardrails",

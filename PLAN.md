@@ -4,7 +4,7 @@ A human-in-the-loop AI agent that helps adjusters review healthcare claims. It g
 
 - **Timebox:** 2–3 days, local only
 - **Data:** synthetic only, never real PHI
-- **Status:** Day 1 done (Steps 1.1–1.7, checkpoint passed). Day 2: Step 2.1 done. Next: Step 2.2 (tools)
+- **Status:** Day 1 done (Steps 1.1–1.7, checkpoint passed). Day 2: Steps 2.1–2.2 done. Next: Step 2.3 (recommendation schema + prompt)
 
 ---
 
@@ -264,10 +264,19 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 - [x] Tests (no keys needed): provider switch, defaults, limits, missing key, guard on every message type, guard after `bind`, known-value names, and the **exact bytes uploaded to LangSmith** contain no PII
 - **Done when:** the script prints a response and the run appears in LangSmith. ✅ Groq replied in 0.5 s, the PII call was blocked before sending (`{'SSN': 1, 'PHONE': 1}`), and the trace was sent redacted. (Your LangSmith key is a write-only tracing key, so the run was checked at the upload boundary rather than read back.)
 
-#### Step 2.2 — Tools (45 min)
-- [ ] `orchestrator/agent/tools.py`: five `@tool` functions that call the services over HTTP (`httpx`) with a timeout
-- [ ] Each tool returns only the fields listed in section 4
-- **Done when:** calling each tool directly in a test returns the expected data.
+#### Step 2.2 — Tools (45 min) ✅
+- [x] `orchestrator/orchestrator/agent/tools.py`: five `@tool` functions that call the services over HTTP (`httpx`) with a timeout
+  - `agent/clients.py`: one client per service (`CLAIMS_API_URL`, `CUSTOMER_API_URL`, `POLICY_RAG_URL`), 10 s timeout (`TOOL_TIMEOUT_S`), one retry for timeouts, connection errors and 502/503/504 (all calls are reads)
+  - The agent calls as itself: a 5-minute `claims_agent` token, minted and refreshed by the client (production: workload identity). The reviewer goes in `X-On-Behalf-Of`, from the run context, never from the LLM
+  - Failures come back as `{"error": "<code>"}` (`not_found`, `forbidden`, `timeout`, `service_unavailable`, `invalid_argument`, `out_of_scope`…), never raised and never with a response body
+- [x] Each tool returns only the fields listed in section 4 (allow-lists; `getClaim` drops `status_history` and the provider name)
+- [x] **Pinned to the claim under review.** The run context (`ClaimContext`: claim, reviewer, member and plan learned from the tools' own results) travels in the run config, which the LLM can't see or change. Asking for another claim, member or plan returns `out_of_scope` and is recorded in `ctx.events`
+- [x] **Untrusted text is wrapped at the tool:** claim notes and policy quotes come back inside `<untrusted_data>` tags, with the notes' injection flags
+- [x] **Evidence:** every search's `search_id` and chunk IDs are recorded in `ctx.searches`, for the citation check in Steps 2.3/2.5
+- [x] `generateRecommendation`: placeholder that stores a `PENDING_REVIEW` recommendation in the run context only (no service call). Step 2.3 adds the full schema
+- [x] `scripts/tools_smoke.py <claim_id>`: the four data tools against the running services, no LLM
+- [x] Tests (42) against the three real services in-process (seeded temp data, no network, no LLM): expected data for 1012, 1015, 1016 (duplicate 0901 found, 1016 left out), 1022 (coverage ended), 1028 (injection flagged and wrapped), 1031 (notes tokenized); no PII in any of the 49 claims' `getClaim` output; out-of-scope claim/member/plan; invalid arguments; agent token and `X-On-Behalf-Of` sent and audited; 4xx/5xx/timeout/service down
+- **Done when:** calling each tool directly in a test returns the expected data. ✅ Also checked against the running services: CLM-2026-1012 → no PA, Bronze, eligible, no history; "MRI prior authorization" → `PRIOR-AUTH-LIST-2026 §2.1` first.
 
 #### Step 2.3 — Recommendation schema + prompt (30 min)
 - [ ] `schemas.py`: Pydantic `Recommendation` matching section 4

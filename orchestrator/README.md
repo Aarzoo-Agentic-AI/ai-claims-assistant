@@ -6,7 +6,9 @@ LangGraph agent, tools, human-in-the-loop flow and the gateway API for the workb
 |---|---|---|
 | `orchestrator/llm.py` | ✅ 2.1 | `get_llm()`: provider switch with limits and the `PiiGuard` |
 | `orchestrator/tracing.py` | ✅ 2.1 | LangSmith tracing through a redacting client only |
-| `orchestrator/agent/` | 2.2–2.6 | tools, schema, graph, guard nodes, human in the loop |
+| `orchestrator/agent/clients.py` | ✅ 2.2 | HTTP clients for the three services: timeout, retry, agent token, `X-On-Behalf-Of` |
+| `orchestrator/agent/tools.py` | ✅ 2.2 | the five agent tools, pinned to the claim under review |
+| `orchestrator/agent/` (rest) | 2.3–2.6 | schema, prompts, graph, guard nodes, human in the loop |
 | `orchestrator/main.py` | 2.8 | gateway API |
 
 ## LLM (`get_llm`)
@@ -58,6 +60,35 @@ LangSmith is a cloud service, so traces leave the machine. To control what's sen
 - **Turning it off:** set `LANGSMITH_TRACING=false`, or leave out `LANGSMITH_API_KEY`, and nothing goes to LangSmith.
 - **API key:** use a write-only tracing key. It can send traces but can't read projects.
 
+## Tools (`orchestrator.agent`)
+
+```python
+from orchestrator.agent import TOOLS, ClaimContext, ServiceClients, run_config
+ctx = ClaimContext(claim_id="CLM-2026-1012", reviewer="alice", clients=ServiceClients())
+TOOLS[0].invoke({"claim_id": "CLM-2026-1012"}, config=run_config(ctx))
+```
+
+| Tool | Calls | Returns |
+|---|---|---|
+| `getClaim(claim_id)` | claims-api `GET /claims/{id}` | codes, amounts, dates, member token, `high_dollar`, provider (NPI, specialty, in-network plans), prior auth on file, `notes_flags`, notes wrapped as untrusted. No `status_history`, no provider name |
+| `getCustomer(member_token, service_date)` | customer-api `GET /members/{t}` + `/eligibility` | plan, eligibility window, eligible on the date + reason, deductible / OOP met and remaining. No identity |
+| `searchPolicy(query, plan_id, service_date)` | policy-rag `POST /search` (k=5) | `search_id`, citation, chunk ID, section, pages, dates, quote wrapped as untrusted |
+| `getClaimHistory(member_token, as_of)` | claims-api `GET /members/{t}/claims?days=365&exclude=<claim>` | prior claims with duplicate-check fields; the claim under review is always left out; `as_of` defaults to the date of service |
+| `generateRecommendation(recommendation, confidence, rationale, citations)` | none (local) | stores a `PENDING_REVIEW` recommendation in the run context. Placeholder until Step 2.3 |
+
+How the tools stay safe whatever the LLM asks:
+- **One claim per run.** `ClaimContext` (claim, reviewer, and the member and plan learned from the tools' own results) is passed in the run config, which is not part of the tool schema: the LLM can't see or change it. A call for another claim, member or plan returns `{"error": "out_of_scope"}` and is recorded in `ctx.events`. An injected "look up member X" in the notes goes nowhere.
+- **Identity.** The agent calls with its own short-lived `claims_agent` token (5 minutes, minted and refreshed by `ServiceClients`); the reviewer goes in `X-On-Behalf-Of` and is audited by policy-rag. The agent can never change a claim: that needs a human's token (Step 2.6).
+- **Minimum necessary.** Each tool returns an allow-listed set of fields, as compact JSON.
+- **Untrusted text.** Notes and policy quotes come back inside `<untrusted_data>` tags; the wrapper strips any such tags inside the text, so it can't close the wrapper early.
+- **Evidence.** `ctx.searches` keeps each search's `search_id` and chunk IDs; `ctx.retrieved_chunk_ids()` is what citations will be checked against.
+- **Errors are results.** Timeouts, unreachable services and 4xx/5xx come back as `{"error": "<code>"}`, never raised and never with the service's response body. One retry for timeouts, connection errors and 502/503/504.
+
+```powershell
+# with the three services running
+uv run python scripts/tools_smoke.py CLM-2026-1012 --query "MRI prior authorization"
+```
+
 ## Smoke test
 
 ```powershell
@@ -78,6 +109,7 @@ tracing:  LangSmith project ai-claims-assistant (PII redacted)
 - limits and missing-key errors
 - the guard on every message type, and still in place after `bind`
 - the bytes uploaded to LangSmith
+- the five tools against the three real services in-process (seeded temp data): expected data, no PII, pinning, invalid arguments, identity headers, HTTP failures
 
 ## Production
 
