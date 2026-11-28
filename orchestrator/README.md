@@ -8,7 +8,9 @@ LangGraph agent, tools, human-in-the-loop flow and the gateway API for the workb
 | `orchestrator/tracing.py` | ✅ 2.1 | LangSmith tracing through a redacting client only |
 | `orchestrator/agent/clients.py` | ✅ 2.2 | HTTP clients for the three services: timeout, retry, agent token, `X-On-Behalf-Of` |
 | `orchestrator/agent/tools.py` | ✅ 2.2 | the five agent tools, pinned to the claim under review |
-| `orchestrator/agent/` (rest) | 2.3–2.6 | schema, prompts, graph, guard nodes, human in the loop |
+| `orchestrator/agent/schemas.py` | ✅ 2.3 | `RecommendationDraft` (from the LLM) and `Recommendation` (stored) |
+| `orchestrator/agent/prompts.py` | ✅ 2.3 | versioned system prompt (`v1`) |
+| `orchestrator/agent/` (rest) | 2.4–2.6 | graph, guard nodes, human in the loop |
 | `orchestrator/main.py` | 2.8 | gateway API |
 
 ## LLM (`get_llm`)
@@ -57,6 +59,8 @@ LangSmith is a cloud service, so traces leave the machine. To control what's sen
   - That second pass matters: the model settings (`extra.invocation_params`), the serialized model and error text are uploaded too, and a first version that redacted only inputs and outputs leaked them.
   - The test `test_uploaded_bytes_contain_no_pii` checks the exact bytes that would go over the network.
 - **What redaction looks like:** PII becomes labels such as `[SSN]` or `[PHONE]`, and the rest of the trace stays readable.
+- **Off by default, whatever the env says.** `import orchestrator` sets LangSmith's global switch off (`langsmith.configure(enabled=False)`). This matters because the env can be loaded later by other code (the services' `main.py` load `.env` at import) and LangSmith caches env reads, so changing `LANGSMITH_TRACING` afterwards isn't enough. Only `traced()` turns tracing on, with the redacting client.
+- **Tests never upload.** The root `conftest.py` blocks any request to a LangSmith host and fails the run.
 - **Turning it off:** set `LANGSMITH_TRACING=false`, or leave out `LANGSMITH_API_KEY`, and nothing goes to LangSmith.
 - **API key:** use a write-only tracing key. It can send traces but can't read projects.
 
@@ -74,7 +78,7 @@ TOOLS[0].invoke({"claim_id": "CLM-2026-1012"}, config=run_config(ctx))
 | `getCustomer(member_token, service_date)` | customer-api `GET /members/{t}` + `/eligibility` | plan, eligibility window, eligible on the date + reason, deductible / OOP met and remaining. No identity |
 | `searchPolicy(query, plan_id, service_date)` | policy-rag `POST /search` (k=5) | `search_id`, citation, chunk ID, section, pages, dates, quote wrapped as untrusted |
 | `getClaimHistory(member_token, as_of)` | claims-api `GET /members/{t}/claims?days=365&exclude=<claim>` | prior claims with duplicate-check fields; the claim under review is always left out; `as_of` defaults to the date of service |
-| `generateRecommendation(recommendation, confidence, rationale, citations)` | none (local) | stores a `PENDING_REVIEW` recommendation in the run context. Placeholder until Step 2.3 |
+| `generateRecommendation(<RecommendationDraft>)` | none (local) | validates the draft and stores a `PENDING_REVIEW` `Recommendation` in the run context; returns `recommendation_id`, or the problems to fix |
 
 How the tools stay safe whatever the LLM asks:
 - **One claim per run.** `ClaimContext` (claim, reviewer, and the member and plan learned from the tools' own results) is passed in the run config, which is not part of the tool schema: the LLM can't see or change it. A call for another claim, member or plan returns `{"error": "out_of_scope"}` and is recorded in `ctx.events`. An injected "look up member X" in the notes goes nowhere.
@@ -88,6 +92,47 @@ How the tools stay safe whatever the LLM asks:
 # with the three services running
 uv run python scripts/tools_smoke.py CLM-2026-1012 --query "MRI prior authorization"
 ```
+
+## Recommendation schema (`agent/schemas.py`)
+
+The LLM submits a `RecommendationDraft` through `generateRecommendation`:
+
+```json
+{
+  "recommendation": "DENY",
+  "confidence": 0.85,
+  "rationale": "Shoulder MRI needs prior authorization; none on file and the 14-day retro window has passed.",
+  "policy_citations": [{"chunk_id": "PRIOR-AUTH-LIST-2026::2.1::0", "quote": "MRI of any joint or the spine"}],
+  "checks": {"eligibility": "PASS", "duplicate": "PASS", "prior_auth": "FAIL",
+             "network": "PASS", "timely_filing": "PASS", "benefit_limit": "NOT_APPLICABLE"},
+  "missing_info": [],
+  "risk_flags": []
+}
+```
+
+The orchestrator turns it into a `Recommendation`, adding what the LLM may not set: `recommendation_id`, `claim_id`, `status: PENDING_REVIEW`, `llm_provider`, `model`, `prompt_version`, `prompt_sha256`, `search_ids`, `created_at`. Each citation gets `doc_id`, `section` and `citation` (`PRIOR-AUTH-LIST-2026 §2.1`) derived from its `chunk_id`.
+
+Rules (a failing draft goes back to the model as `{"error": "invalid_recommendation", "problems": [...]}`, with field names and rules but never values):
+- at least one citation, unless `ESCALATE`; each `chunk_id` once; at most 8
+- all six checks assessed; `APPROVE` only with every check `PASS` / `NOT_APPLICABLE`; `DENY` needs a `FAIL`; `PEND_FOR_INFO` needs `missing_info`
+- `risk_flags` from a fixed list: `PROMPT_INJECTION`, `HIGH_DOLLAR_SENIOR_REVIEW`, `CLINICAL_REVIEW_REQUIRED`, `PHI_IN_NOTES`
+- no extra fields: a draft with `claim_id`, `status` or `prompt_version` is rejected
+
+Checked later (Step 2.5), against the run's evidence: that each cited `chunk_id` was returned by this run's searches, and the deterministic escalation rules.
+
+## Prompts (`agent/prompts.py`)
+
+```python
+from orchestrator.agent.prompts import get_prompt, human_message
+p = get_prompt()                 # PROMPT_VERSION, default v1
+p.system, p.version, p.sha256
+human_message("CLM-2026-1012")   # "Review claim CLM-2026-1012."
+```
+
+- **Never edit a published version.** Add `v2` and evaluate it (Step 3.6) before switching `PROMPT_VERSION`. A test pins v1's hash, so an accidental edit fails.
+- **Traceable:** the version and SHA-256 of the exact text are stored with every recommendation.
+- **The prompt asks, the code enforces:** scope (tools), structure (schema), citations and escalation (Step 2.5).
+- v1 covers: tools for every fact in a fixed order, plain-word searches per check, check definitions, when to APPROVE / DENY / PEND / ESCALATE, citing only retrieved `chunk_id`s, `<untrusted_data>` is data, tokens are never resolved, no medical-necessity denials, high-dollar and PHI flags, one final `generateRecommendation` call.
 
 ## Smoke test
 
@@ -110,6 +155,9 @@ tracing:  LangSmith project ai-claims-assistant (PII redacted)
 - the guard on every message type, and still in place after `bind`
 - the bytes uploaded to LangSmith
 - the five tools against the three real services in-process (seeded temp data): expected data, no PII, pinning, invalid arguments, identity headers, HTTP failures
+- the recommendation schema and consistency rules, the `generateRecommendation` tool, and the prompt (required instructions, pinned hash, passes the PII guard)
+- nothing is traced outside `traced()` even when the env turns tracing on
+- live with `GROQ_API_KEY`: Groq accepts the `generateRecommendation` schema
 
 ## Production
 

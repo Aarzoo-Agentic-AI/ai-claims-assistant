@@ -4,9 +4,12 @@ LangSmith is a cloud service, so trace data leaves the machine. Every trace
 input and output goes through the sanitizer first: PII becomes labels such as
 [SSN] or [PHONE], and the rest of the trace stays readable.
 
-To make the redacting client the ONLY way traces are sent, configure_tracing()
-switches off LangChain's environment-based auto-tracing (which would use an
-unredacted default client). Tracing then happens only inside `traced()`.
+The redacting client is the ONLY way traces are sent. LangChain's environment-
+based auto-tracing would use an unredacted default client, so it is switched off
+as soon as this module is imported (`import orchestrator` does it), with
+LangSmith's global setting. That setting wins over LANGSMITH_TRACING even when
+the env is loaded later (LangSmith caches env reads, so changing the env var
+afterwards would not be enough). Tracing then happens only inside `traced()`.
 
     from orchestrator.tracing import configure_tracing, traced
     configure_tracing()
@@ -23,7 +26,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Iterator
 
+import langsmith
 from langsmith import Client
+from langsmith import utils as ls_utils
 from langsmith.run_helpers import tracing_context
 
 from sanitization import Sanitizer
@@ -74,6 +79,14 @@ _settings: TracingSettings | None = None
 _client: Client | None = None
 
 
+def block_auto_tracing() -> None:
+    """Fail safe: no tracing in this process outside `traced()`, whatever the env says."""
+    langsmith.configure(enabled=False)
+
+
+block_auto_tracing()
+
+
 def configure_tracing() -> TracingSettings:
     """Read the tracing settings once, then turn off env-based auto-tracing."""
     global _settings, _client
@@ -86,6 +99,8 @@ def configure_tracing() -> TracingSettings:
         )
         for v in _TRACE_ENV_FLAGS:
             os.environ[v] = "false"
+        ls_utils.get_env_var.cache_clear()
+        block_auto_tracing()
         if _settings.active:
             _client = Client(
                 hide_inputs=redact,

@@ -16,8 +16,9 @@ Safety rules, enforced here in code and not left to the prompt:
   them as data, never as instructions.
 - Evidence. Every policy search is recorded in `ctx.searches`, so later
   checks can confirm each citation came from this run.
-- Read-only. No tool changes a claim. generateRecommendation only stores a
-  PENDING_REVIEW recommendation in the run context for a human to decide on.
+- Read-only. No tool changes a claim. generateRecommendation validates the
+  draft against the schema (schemas.py) and stores a PENDING_REVIEW
+  recommendation in the run context for a human to decide on.
 - Errors are returned as {"error": "<code>"}, never raised, so the agent can
   pend or escalate instead of crashing.
 """
@@ -29,15 +30,18 @@ import json
 import re
 import uuid
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Annotated, Any, Callable
 
 from langchain_core.runnables import RunnableConfig
-from langchain_core.tools import tool
+from langchain_core.tools import StructuredTool, tool
+from pydantic import ValidationError
 
 from guardrails import wrap_untrusted
 
 from .clients import ServiceClients, ToolError
+from .prompts import PromptSpec, get_prompt
+from .schemas import Recommendation, RecommendationDraft
 
 CTX_KEY = "claim_ctx"
 
@@ -45,7 +49,6 @@ CLAIM_ID_RE = re.compile(r"^CLM-\d{4}-\d{4}$")
 MEMBER_TOKEN_RE = re.compile(r"^MBR-[0-9a-f]{12}$")
 PLAN_ID_RE = re.compile(r"^[A-Z0-9-]{3,40}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-RECOMMENDATIONS = ("APPROVE", "DENY", "PEND_FOR_INFO", "ESCALATE")
 HISTORY_DAYS = 365
 SEARCH_K = 5
 
@@ -57,13 +60,17 @@ class ClaimContext:
     claim_id: str
     reviewer: str
     clients: ServiceClients
+    # Which model and prompt run this review: stored with the recommendation.
+    prompt: PromptSpec = field(default_factory=get_prompt)
+    llm_provider: str | None = None
+    model: str | None = None
     # Learned from the agent's own tool results, never typed by the LLM.
     member_token: str | None = None
     plan_id: str | None = None
     service_date: str | None = None
     # Evidence and events for later checks and the audit log.
     searches: list[dict[str, Any]] = field(default_factory=list)
-    recommendation: dict[str, Any] | None = None
+    recommendation: Recommendation | None = None
     events: list[dict[str, str]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -291,43 +298,49 @@ def get_claim_history(
     return _dump(out)
 
 
-@tool("generateRecommendation")
+def _draft_problems(exc: ValidationError) -> str:
+    """Which fields are wrong and why, never the values (they may echo claim data)."""
+    problems = []
+    for e in exc.errors(include_input=False, include_url=False):
+        where = ".".join(str(x) for x in e["loc"])
+        msg = e["msg"].removeprefix("Value error, ")
+        problems.append(f"{where}: {msg}" if where else msg)
+    return _dump({"error": "invalid_recommendation", "problems": problems[:10]})
+
+
 @_safe("generateRecommendation")
-def generate_recommendation(
-    recommendation: Annotated[str, "APPROVE, DENY, PEND_FOR_INFO or ESCALATE"],
-    confidence: Annotated[float, "0 to 1"],
-    rationale: Annotated[str, "Short plain-language reasoning"],
-    citations: Annotated[list[str], "chunk_id of each policy passage the recommendation rests on"],
-    config: RunnableConfig,
-) -> str:
-    """Record your final recommendation for a human reviewer. It is stored as
-    PENDING_REVIEW; it never changes the claim. Call it once, at the end."""
-    # Placeholder until Step 2.3 adds the full Recommendation schema and checks.
+def _generate_recommendation(config: RunnableConfig, **draft: Any) -> str:
     ctx = _ctx(config)
-    rec = (recommendation or "").strip().upper()
-    if rec not in RECOMMENDATIONS:
-        raise ToolError("invalid_argument", "recommendation")
     try:
-        conf = float(confidence)
-    except (TypeError, ValueError):
-        raise ToolError("invalid_argument", "confidence")
-    if not 0.0 <= conf <= 1.0:
-        raise ToolError("invalid_argument", "confidence (0 to 1)")
-    text = (rationale or "").strip()
-    if not 1 <= len(text) <= 2000:
-        raise ToolError("invalid_argument", "rationale")
-    if not isinstance(citations, list) or not all(isinstance(c, str) for c in citations):
-        raise ToolError("invalid_argument", "citations")
-    ctx.recommendation = {
-        "recommendation_id": f"REC-{uuid.uuid4().hex[:12]}",
-        "claim_id": ctx.claim_id,
-        "recommendation": rec,
-        "confidence": conf,
-        "rationale": text,
-        "citations": citations,
-        "status": "PENDING_REVIEW",
-    }
-    return _dump({"recommendation_id": ctx.recommendation["recommendation_id"], "status": "PENDING_REVIEW"})
+        d = RecommendationDraft.model_validate(draft)
+    except ValidationError as exc:  # args are validated by the tool already; this is a backstop
+        return _draft_problems(exc)
+    rec = Recommendation.from_draft(
+        d,
+        recommendation_id=f"REC-{uuid.uuid4().hex[:12]}",
+        claim_id=ctx.claim_id,
+        llm_provider=ctx.llm_provider,
+        model=ctx.model,
+        prompt_version=ctx.prompt.version,
+        prompt_sha256=ctx.prompt.sha256,
+        search_ids=[x["search_id"] for x in ctx.searches],
+        created_at=datetime.now(timezone.utc),
+    )
+    ctx.recommendation = rec
+    return _dump({"recommendation_id": rec.recommendation_id, "status": rec.status})
+
+
+generate_recommendation = StructuredTool.from_function(
+    func=_generate_recommendation,
+    name="generateRecommendation",
+    description=(
+        "Submit your final recommendation for the human reviewer. Call it once, at the end. "
+        "It is stored as PENDING_REVIEW and never changes the claim. "
+        "If it returns an error, fix the listed problems and call it again."
+    ),
+    args_schema=RecommendationDraft,
+    handle_validation_error=_draft_problems,
+)
 
 
 TOOLS = [get_claim, get_customer, search_policy, get_claim_history, generate_recommendation]

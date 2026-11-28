@@ -9,8 +9,20 @@ from orchestrator.llm import PiiBlockedError, PiiGuard
 
 @pytest.fixture(autouse=True)
 def reset(monkeypatch):
+    import requests
+
     for v in ("LANGSMITH_TRACING", "LANGCHAIN_TRACING_V2", "LANGCHAIN_TRACING", "LANGSMITH_API_KEY", "LANGCHAIN_API_KEY"):
         monkeypatch.delenv(v, raising=False)
+
+    def offline(self, method, url, *args, **kwargs):
+        # A new LangSmith client asks the server for /info in the background. Answer it here:
+        # these tests never touch the network (and the root conftest fails the run if they do).
+        r = requests.Response()
+        r.status_code, r._content, r.url = 200, b'{"version":"0.0.0"}', url
+        r.headers["Content-Type"] = "application/json"
+        return r
+
+    monkeypatch.setattr(requests.Session, "request", offline)
     tracing._reset_for_tests()
     yield
     tracing._reset_for_tests()
@@ -108,3 +120,53 @@ def test_redact_run_keeps_ids_and_timestamps():
 def test_traced_is_a_noop_when_off():
     with tracing.traced(run_name="x") as s:
         assert not s.active
+
+
+def test_nothing_is_traced_outside_traced_even_if_env_turns_tracing_on(monkeypatch):
+    """Regression: the services' main.py modules load .env at import. In a test run,
+    that put LANGSMITH_TRACING=true and the real key into the process, and tool calls
+    made outside traced() were auto-traced by LangChain's default (unredacted) client.
+    LangSmith caches env reads, so the env has to be overridden by its global setting."""
+    import langsmith
+    import requests
+    from langchain_core.tools import tool
+    from langchain_core.tracers.langchain import wait_for_all_tracers
+    from langsmith import utils as ls_utils
+
+    sent = []
+
+    def capture(self, method, url, *args, **kwargs):
+        sent.append(url)
+        r = requests.Response()
+        r.status_code, r._content = 200, b"{}"
+        return r
+
+    monkeypatch.setattr(requests.Session, "request", capture)
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGSMITH_API_KEY", "lsv2_fake_test_key")
+    ls_utils.get_env_var.cache_clear()
+    assert ls_utils.get_env_var("TRACING") == "true"  # the env now says: trace, and it is cached
+
+    @tool
+    def echo(text: str) -> str:
+        """Echo the text."""
+        return text
+
+    def run_untraced():
+        echo.invoke({"text": "Member SSN 900-12-3456"})
+        FakeListChatModel(responses=["ok"]).invoke("hello")
+        wait_for_all_tracers()
+
+    try:
+        # Control: without the global switch the same calls ARE uploaded, so this test can see a leak.
+        langsmith.configure(enabled=None)
+        run_untraced()
+        assert any("smith.langchain.com" in u for u in sent)
+
+        sent.clear()
+        tracing.block_auto_tracing()  # what importing orchestrator does
+        run_untraced()
+        assert sent == []
+    finally:
+        tracing.block_auto_tracing()
+        ls_utils.get_env_var.cache_clear()

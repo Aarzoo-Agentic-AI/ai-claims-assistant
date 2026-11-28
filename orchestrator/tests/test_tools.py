@@ -11,7 +11,6 @@ from langchain_core.messages import ToolMessage
 from guardrails import verify_token
 from orchestrator.agent import TOOLS, ClaimContext, ServiceClients, ServiceSettings, ToolError, run_config
 from orchestrator.agent.tools import (
-    generate_recommendation,
     get_claim,
     get_claim_history,
     get_customer,
@@ -58,7 +57,7 @@ def test_tool_names_and_llm_visible_arguments():
         "getCustomer": ["member_token", "service_date"],
         "searchPolicy": ["plan_id", "query", "service_date"],
         "getClaimHistory": ["as_of", "member_token"],
-        "generateRecommendation": ["citations", "confidence", "rationale", "recommendation"],
+        "generateRecommendation": ["checks", "confidence", "missing_info", "policy_citations", "rationale", "recommendation", "risk_flags"],
     }
     # The run context is never part of what the LLM sees or writes.
     for t in TOOLS:
@@ -254,37 +253,7 @@ def test_bad_date_is_rejected(services):
     assert out == {"error": "invalid_argument", "detail": "service_date (use YYYY-MM-DD)"}
 
 
-# ------------------------------------------------- generateRecommendation
-
-
-def offline_ctx(claim_id="CLM-2026-1012"):
-    def no_network(request):
-        raise AssertionError("generateRecommendation must not call any service")
-
-    mock = httpx.Client(transport=httpx.MockTransport(no_network), base_url="http://x")
-    return ClaimContext(claim_id=claim_id, reviewer="alice",
-                        clients=ServiceClients(SETTINGS, http={"claims": mock, "customer": mock, "policy": mock}))
-
-
-def test_recommendation_is_stored_pending_review_only():
-    ctx = offline_ctx()
-    out = call(generate_recommendation, ctx, recommendation="pend_for_info", confidence=0.8,
-               rationale="Prior authorization required for MRI and not on file.",
-               citations=["PRIOR-AUTH-LIST-2026::2.1::0"])
-    assert out["status"] == "PENDING_REVIEW" and out["recommendation_id"].startswith("REC-")
-    assert ctx.recommendation["claim_id"] == "CLM-2026-1012"  # from the context, never from the LLM
-    assert ctx.recommendation["recommendation"] == "PEND_FOR_INFO"
-
-
-@pytest.mark.parametrize("args, field", [
-    ({"recommendation": "PAY_NOW", "confidence": 0.9}, "recommendation"),
-    ({"recommendation": "APPROVE", "confidence": 1.5}, "confidence"),
-    ({"recommendation": "APPROVE", "confidence": 0.9, "rationale": ""}, "rationale"),
-])
-def test_recommendation_validation(args, field):
-    ctx = offline_ctx()
-    out = call(generate_recommendation, ctx, **{"rationale": "ok", "citations": [], **args})
-    assert out["error"] == "invalid_argument" and field in out["detail"] and ctx.recommendation is None
+# generateRecommendation: see test_recommendation.py
 
 
 # ------------------------------------------------- identity and failures
