@@ -105,7 +105,7 @@ With the three services running and `GROQ_API_KEY` set:
 uv run python scripts/run_agent.py            # CLM-2026-1001, 1012, 1016
 ```
 
-For each claim it prints the tools called, the recommendation (decision, confidence, checks, citations, flags) and token use, with the answer key's expected result for comparison. Every recommendation is `PENDING_REVIEW`; no claim is changed. With LangSmith configured, each review is one trace named `review CLM-…`, PII redacted. On Groq's free tier a review takes 1.5 to 3.5 minutes.
+For each claim it prints the tools called, the recommendation (decision, confidence, checks, citations, flags, and any escalation rule that changed the agent's answer) and token use, with the answer key's expected result for comparison. Try `CLM-2026-1028 CLM-2026-1031` for the injection and PHI-in-notes cases. Every recommendation is `PENDING_REVIEW`; no claim is changed. With LangSmith configured, each review is one trace named `review CLM-…`, PII redacted. On Groq's free tier a review takes 1.5 to 3.5 minutes.
 
 ### 4. Get a login token and a member token
 

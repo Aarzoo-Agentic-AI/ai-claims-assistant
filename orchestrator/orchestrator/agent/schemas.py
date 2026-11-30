@@ -9,8 +9,8 @@ Two models, so the LLM only fills in what is its job to decide:
 
 Structural and consistency rules live here, so a malformed or self-contradicting
 draft goes straight back to the model to fix. Whether each citation was really
-retrieved in this run (Step 2.5 validate_output) and the escalation rules
-(Step 2.5 policy_rules) are checked later, against the run's evidence.
+retrieved in this run and the escalation rules are checked later, against the
+run's evidence (guards.py: validate_output, policy_rules).
 """
 
 from __future__ import annotations
@@ -133,6 +133,13 @@ class PolicyCitation(_Strict):
                    citation=f"{m['doc_id']} §{m['section']}", quote=c.quote)
 
 
+class AgentAnswer(_Strict):
+    """What the agent recommended before an escalation rule changed it."""
+
+    recommendation: RecommendationValue
+    confidence: float = Field(ge=0.0, le=1.0)
+
+
 class Recommendation(_Strict):
     """The stored recommendation. Always PENDING_REVIEW: only a human decides."""
 
@@ -148,6 +155,10 @@ class Recommendation(_Strict):
     checks: Checks
     missing_info: list[str]
     risk_flags: list[RiskFlag]
+    # Deterministic escalation rules (guards.py policy_rules) that changed the agent's draft.
+    rules_applied: list[str] = Field(default_factory=list)
+    agent_recommendation: AgentAnswer | None = Field(
+        default=None, description="The agent's own answer, kept when a rule changed the recommendation")
     # Traceability: which model and which exact prompt produced it, and which searches it may cite.
     llm_provider: str | None
     model: str | None

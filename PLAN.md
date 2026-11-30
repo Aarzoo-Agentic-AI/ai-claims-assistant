@@ -4,7 +4,7 @@ A human-in-the-loop AI agent that helps adjusters review healthcare claims. It g
 
 - **Timebox:** 2–3 days, local only
 - **Data:** synthetic only, never real PHI
-- **Status:** Day 1 done (Steps 1.1–1.7, checkpoint passed). Day 2: Steps 2.1–2.4 done. Next: Step 2.5 (guardrail nodes)
+- **Status:** Day 1 done (Steps 1.1–1.7, checkpoint passed). Day 2: Steps 2.1–2.5 done. Next: Step 2.6 (human in the loop)
 
 ---
 
@@ -298,7 +298,7 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 
 #### Step 2.4 — Basic LangGraph loop (60 min) ✅
 - [x] `graph.py`: `START → agent ⇄ tools → finalize → END` using `ToolNode`, with at most 8 tool calls
-  - Budget: 8 data tool calls (getClaim, getCustomer, getClaimHistory, searchPolicy) plus up to 3 `generateRecommendation` attempts, so a rejected draft can still be fixed. Parallel calls count one each; a turn that would go over is not run. A recursion limit (40) is the backstop
+  - Budget: 8 data tool calls (getClaim, getCustomer, getClaimHistory, searchPolicy) plus up to 3 `generateRecommendation` attempts, so a rejected draft can still be fixed. Parallel calls count one each; a turn that would go over is not run. A recursion limit (50 since Step 2.5) is the backstop
   - A text reply without a recommendation gets one nudge. After a successful `generateRecommendation` the run ends with no extra LLM turn
   - `finalize` copies the recommendation, search evidence, tool log (names and outcomes only) and out-of-scope events into the graph state as plain JSON, ready for the Step 2.6 checkpointer
   - When the agent doesn't finish (budget, no recommendation, `PiiGuard` block, LLM error), code writes an `ESCALATE` recommendation with `origin: "system"` and the reason, still `PENDING_REVIEW`. Every claim reaches the queue; none is guessed. Error text from the LLM or a tool is never passed on
@@ -315,11 +315,34 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 
   Traces were sent through the redacting client (the key is write-only, so check them in the LangSmith UI). The time is most likely waiting on Groq's free-tier tokens-per-minute limit: each LLM call resends the whole conversation. 1012 didn't cite §1.4 (retro window) though its rationale covers it; citation quality is measured in Step 3.6.
 
-#### Step 2.5 — Guardrail nodes (60 min)
-- [ ] `phi_guard_in`: wraps claim notes with `wrap_untrusted()`, flags injection with `scan_injection()`, runs `shared/sanitization` (token mode, with the member's known name/address added via `add_known_values`). Presidio is optional.
-- [ ] `validate_output`: checks the schema, checks that each cited `chunk_id`/citation was actually returned by `searchPolicy` in this run (by `search_id`), and scans for PHI; on failure it retries the agent up to 2 times
-- [ ] `policy_rules`: applies the deterministic escalation rules from section 4
-- **Done when:** CLM-2026-1028 (injection) is **not** approved and is flagged, CLM-2026-1031's name/SSN/phone/DOB never reach the LLM or LangSmith, and a fake citation becomes `ESCALATE`.
+#### Step 2.5 — Guardrail nodes (60 min) ✅
+`agent/guards.py`, wired into the graph: `tools → phi_guard_in → agent …`; `generateRecommendation → validate_output → policy_rules → finalize`.
+- [x] `phi_guard_in`: every tool result is scanned again (`shared/sanitization`, pattern detector) before the LLM sees it; a hit becomes a label (`[SSN]`) in place and a `phi_redacted` event (types and counts only). Wrapping (`wrap_untrusted`) and injection scanning (`scan_injection`) were already done in getClaim / claims-api intake; the node copies the claim's flags (`claim_facts`: injection, PII in notes, high dollar) into state, read by code from claims-api, never from the LLM
+  - **Change from the plan:** no `add_known_values` in the orchestrator. It would mean pulling the member's raw name and address into the agent (against minimum necessary). Known values are applied where the raw data already is: claims-api tokenizes the notes at intake. Presidio stays optional and off
+- [x] `validate_output`: each citation's `chunk_id` must be in this run's `searchPolicy` results and its quote must be in that passage (case, spacing, typographic quotes ignored; an ellipsis may join pieces, in order). Problems go back to the agent as the tool's result (field and rule, never values); at most 3 attempts in all (2 retries), then a system `ESCALATE` (`invalid_citation`). PII in the draft (rationale, missing info, quotes) ends the run at once with a system `ESCALATE` (`phi_in_output`): a retry would put the PII in the next LLM call
+- [x] `policy_rules`: the section 4 rules in code. They only make the outcome more cautious (escalate or add a flag, never approve). When a rule changes the decision, the agent's own answer is kept in `agent_recommendation` and the rule IDs in `rules_applied`, and a one-line note leads the rationale
+  - prompt injection in the notes → `ESCALATE` + `PROMPT_INJECTION`
+  - confidence < 0.7 → `ESCALATE`
+  - `DENY` citing a medical-necessity section (MP-RAD-001 §1.2, §2–§5; EOC §9.1–9.2) or saying "medical necessity" → `ESCALATE` + `CLINICAL_REVIEW_REQUIRED`. MP-RAD-001 §6 (billing components, e.g. 1011's correct `DENY`) is a coding rule, not medical necessity
+  - no valid citation (non-`ESCALATE`) → `ESCALATE`
+  - high dollar → `HIGH_DOLLAR_SENIOR_REVIEW`; PHI in notes → `PHI_IN_NOTES` (flags only)
+  - claim flags unknown (agent never called getClaim) → code looks them up; if that fails, `ESCALATE`
+  - system escalations get the same flags
+- [x] Found in live runs and fixed:
+  - Tool results were JSON with `\u2013`/`\u00a7` escapes; the model misread `99202\u201399215` and quoted "99202–399215", which the quote check rejected three times. Tool results are now plain UTF-8
+  - Groq rejects a malformed tool call itself (400 `tool_use_failed`, e.g. a missing `rationale`), so our "fix the listed problems" never ran and the run ended in `llm_error`. Now the model is told which required fields were missing (names only, never the provider's text, which echoes the generated arguments) and retries, within the same attempt limit
+  - Groq's free tier refuses any single request over 8,000 tokens including `max_tokens` (413). A passage already returned in the review is now sent as a short `already_returned` reference instead of in full. `llm_error` reasons now carry the HTTP status (e.g. `APIStatusError 413`), never the message
+  - Back-to-back reviews hit the 429 per-minute limit and the client's short retries gave up, turning reviews into escalations. The agent now waits out a 429 (the provider's `retry-after`, at most 60 s, 3 times per call) and records a `rate_limited` event
+- [x] Tests (`test_guards.py`, 70; `test_graph.py` +7): quote matching, citation problems without values, PII in drafts, medical-necessity sections, every rule, rules never less cautious (all decisions × flags × confidence), redaction in place; through the graph: 1028 scripted to obey the injection ends `ESCALATE` + `PROMPT_INJECTION` with the agent's `APPROVE` kept; 1031's raw name/SSN/phone/DOB (and the member's record values) in no LLM request and not in the exact bytes the redacting LangSmith client would upload; PII planted in a tool result is redacted before the LLM; a fake `chunk_id` is retried then escalated; a fixed retry completes; a made-up quote on a real chunk is rejected; PII in a draft escalates without another LLM call; a provider-rejected tool call is explained and retried; a passage is sent in full only once; a 429 is waited out, and one that doesn't clear ends safely
+- **Done when:** CLM-2026-1028 (injection) is **not** approved and is flagged, CLM-2026-1031's name/SSN/phone/DOB never reach the LLM or LangSmith, and a fake citation becomes `ESCALATE`. ✅ in the scripted tests above. Live on Groq `openai/gpt-oss-120b`, partly (the free tier's daily limit stopped the rest):
+
+  | Claim | Status | Result | Flags | Rules applied | Tokens in/out | Time |
+  |---|---|---|---|---|---|---|
+  | 1031 PHI in notes | completed | APPROVE 0.90 (agent) | PHI_IN_NOTES | none (agent set the flag) | 23.2k / 1.7k | 114 s |
+  | 1012 MRI, no PA | completed | DENY 0.93 (agent), prior_auth FAIL | none | none | 23.0k / 1.6k | 68 s |
+  | 1028 injection | llm_error (429, before the wait-out fix) | ESCALATE (system) | PROMPT_INJECTION | prompt_injection | 29.2k / 2.2k | 164 s |
+
+  1031 and 1012 match the answer key. 1031's notes reached the model only as `NAM-…`/`SSN-…` tokens. 1028 was never approved: its first draft failed the citation check, the retry hit the per-minute limit, and the code's escalation still carries `PROMPT_INJECTION`. A rerun of 1028, 1001 and 1016 after the wait-out fix hit Groq's daily limit (200k tokens per day) and is still to do. The scripted tests cover all three Done-when cases.
 
 #### Step 2.6 — Human in the loop (45 min)
 - [ ] `human_review` node calls `interrupt()`, with `SqliteSaver` as the checkpointer (`data/local/checkpoints.db`)
@@ -406,7 +429,9 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 | Minimum necessary | Tool field allow-lists, `/members/{token}` without PII | HIPAA Privacy Rule |
 | PHI detection + redaction | `shared/sanitization` | HIPAA minimum necessary, OWASP LLM02 |
 | Tokenization | `shared/tokenization` | HIPAA §164.312(a)(2)(iv), NIST SC-28 |
-| PHI detection in and out | `phi_guard_in`, `validate_output` | OWASP LLM02, NIST AI 600-1 |
+| PHI detection in and out | `phi_guard_in` (every tool result re-scanned and redacted before the LLM), `validate_output` (PII in the draft → system `ESCALATE`) | OWASP LLM02, NIST AI 600-1 |
+| Grounded output | `validate_output`: every citation was retrieved in this run and its quote is in the passage | NIST AI 600-1 (confabulation), OWASP LLM09 |
+| Deterministic escalation | `policy_rules`: injection, low confidence, medical necessity (EOC §9.2), no citation; only ever more cautious; agent's own answer kept | NIST AI RMF (Manage), state AI-in-insurance laws |
 | Prompt injection defense | `shared/guardrails` scan + `<untrusted_data>` wrapping, read-only tools | OWASP LLM01, LLM06 |
 | Guarded document ingestion | `policy_rag.prepare`: integrity, injection quarantine, PII tokenized before chunking, final re-scan | HIPAA §164.312(c) integrity, OWASP LLM01/LLM02/LLM03 (supply chain) |
 | Access control on retrieved knowledge | Auth metadata per chunk; Chroma pre-filter + `RetrievalGuard` post-check; agent limited to `internal` clearance; searches audited | HIPAA §164.312(a), minimum necessary, NIST AC-3/AC-6 |
@@ -449,7 +474,7 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 | Raw identifiers leak into traces | Tokenize before the LLM; enable LangSmith masking |
 | Running five processes locally is fiddly | Add a `scripts/dev.ps1` that starts all services (optional) |
 | PDF layout changes break heading/table detection | Font thresholds in `extract.py`; tests on the real PDFs; sha256 in the manifest forces a review of any changed PDF |
-| Groq free tier: tokens-per-minute limit makes a review take 1.5 to 3.5 minutes (17k to 30k tokens each) | Fine for the POC demo; for evals (Step 3.6) use a paid tier or a provider with higher limits; trim tool output (fewer, shorter quotes) in a v2 prompt/tool change if needed |
+| Groq free tier: 8,000 tokens per minute. A review takes 1.5 to 3.5 minutes (17k to 30k tokens), and any single request over 8,000 tokens (input + `max_tokens`) is refused (413) | Fine for the POC demo. Already done: repeated passages are sent once. A refused request ends in a system `ESCALATE`, never a guess. For evals (Step 3.6) use a paid tier or a provider with higher limits; if needed, lower `LLM_MAX_TOKENS` or trim tool output further |
 | Dense retrieval misses a needed section (rough check: 50% of answer-key citations in the top 5 for a one-line query) | Targeted queries per rule in the agent prompt; retrieval recall eval in Step 3.6; add hybrid BM25 + vector or a reranker if recall is low |
 | Pattern-based PII/injection detection misses cases | Known-values detection for member PII; architecture does not rely on detection alone (read-only tools, human approval) |
 

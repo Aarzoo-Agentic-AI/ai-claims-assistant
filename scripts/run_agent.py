@@ -1,6 +1,7 @@
-"""Run the claims agent on real claims (Step 2.4). Uses the LLM in .env.
+"""Run the claims agent on real claims (Steps 2.4, 2.5). Uses the LLM in .env.
 
     uv run python scripts/run_agent.py                         # CLM-2026-1001, 1012, 1016
+    uv run python scripts/run_agent.py CLM-2026-1028 CLM-2026-1031   # injection, PHI in notes
     uv run python scripts/run_agent.py CLM-2026-1028 --reviewer alice
 
 Needs claims-api (:8001), customer-api (:8002) and policy-rag (:8003) running.
@@ -58,6 +59,10 @@ def main() -> int:
             print(f"cites:   {c['citation']}: \"{c['quote'][:90]}\"")
         if rec["risk_flags"]:
             print(f"flags:   {', '.join(rec['risk_flags'])}")
+        if rec["rules_applied"]:
+            was = rec["agent_recommendation"]
+            print(f"rules:   {', '.join(rec['rules_applied'])}"
+                  + (f"  (agent said {was['recommendation']} {was['confidence']})" if was else ""))
         if rec["missing_info"]:
             print(f"missing: {'; '.join(rec['missing_info'])}")
         print(f"why:     {rec['rationale']}")

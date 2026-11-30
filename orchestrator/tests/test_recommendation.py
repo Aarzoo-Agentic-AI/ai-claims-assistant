@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from orchestrator.agent import ClaimContext, ServiceClients, ServiceSettings, run_config
 from orchestrator.agent.prompts import PROMPTS, PromptConfigError, get_prompt, human_message
 from orchestrator.agent.schemas import CitationDraft, PolicyCitation, Recommendation, RecommendationDraft
-from orchestrator.agent.tools import generate_recommendation
+from orchestrator.agent.tools import generate_recommendation, make_recommendation
 from orchestrator.llm import LLMSettings, PiiGuard, get_llm
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -167,15 +167,17 @@ def submit(ctx, args):
     return json.loads(generate_recommendation.invoke(args, config=run_config(ctx)))
 
 
-def test_tool_stores_recommendation_with_run_fields():
+def test_tool_hands_the_draft_to_the_checks_and_run_fields_come_from_code():
     ctx = offline_ctx()
     ctx.searches.append({"search_id": "s-1", "results": []})
     out = submit(ctx, draft(
         recommendation="DENY", checks={**ALL_PASS, "prior_auth": "FAIL"},
         policy_citations=[{"chunk_id": CITE["chunk_id"], "quote": '<untrusted_data source="policy">MRI of any joint</untrusted_data>'}],
     ))
-    rec = ctx.recommendation
-    assert out == {"recommendation_id": rec.recommendation_id, "status": "PENDING_REVIEW"}
+    # Not final yet: validate_output and policy_rules (guards.py) run next, in the graph.
+    assert out == {"status": "received"} and ctx.recommendation is None
+    rec = make_recommendation(ctx, ctx.draft)
+    assert rec.status == "PENDING_REVIEW" and rec.rules_applied == [] and rec.agent_recommendation is None
     assert (rec.claim_id, rec.llm_provider, rec.model) == ("CLM-2026-1012", "groq", "openai/gpt-oss-120b")
     assert (rec.prompt_version, rec.prompt_sha256) == ("v1", PROMPTS["v1"].sha256)
     assert rec.search_ids == ["s-1"]
@@ -189,7 +191,7 @@ def test_tool_returns_problems_without_values():
     assert out["error"] == "invalid_recommendation"
     assert any("at least one citation" in p for p in out["problems"])
     assert "900-12-3456" not in json.dumps(out)  # problems name fields, never echo values
-    assert ctx.recommendation is None
+    assert ctx.draft is None and ctx.recommendation is None
 
 
 def test_tool_rejects_run_fields_from_the_llm():
@@ -197,7 +199,7 @@ def test_tool_rejects_run_fields_from_the_llm():
     out = submit(ctx, draft(claim_id="CLM-2026-9999", status="APPROVED"))
     assert out["error"] == "invalid_recommendation"
     assert {"claim_id: Extra inputs are not permitted", "status: Extra inputs are not permitted"} <= set(out["problems"])
-    assert ctx.recommendation is None
+    assert ctx.draft is None and ctx.recommendation is None
 
 
 def test_tool_schema_is_what_the_llm_sees():

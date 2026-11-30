@@ -13,7 +13,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from guardrails import create_token
 from orchestrator.agent import ServiceClients, ServiceSettings
 from orchestrator.agent.graph import MAX_DATA_CALLS, NUDGE, build_graph, run_review
-from orchestrator.agent.tools import ClaimContext, run_config
+from orchestrator.agent.tools import ClaimContext, run_config, search_policy
 from orchestrator.llm import PiiGuard
 
 SECRET = "test-secret-" + "x" * 40  # same as conftest.py
@@ -56,11 +56,20 @@ CHECKS_DENY_PA = {"eligibility": "PASS", "duplicate": "PASS", "prior_auth": "FAI
 SEARCH = {"plan_id": "BRONZE-EPO-2026", "service_date": "2026-10-20"}
 
 
-def deny_1012(chunk_id="PRIOR-AUTH-LIST-2026::2.1::0"):
-    return call("generateRecommendation", recommendation="DENY", confidence=0.8,
+def retrieved(services, claim_id="CLM-2026-1012", query="MRI prior authorization", **search):
+    """(chunk_id, quote) of the first passage a real search returns: what the agent would cite."""
+    ctx = ClaimContext(claim_id=claim_id, reviewer="alice", clients=clients(services))
+    search_policy.invoke({"query": query, **(search or SEARCH)}, config=run_config(ctx))
+    top = ctx.searches[0]["results"][0]
+    return top["chunk_id"], " ".join(top["text"].split())[:80]
+
+
+def deny_1012(services, cite=None, **over):
+    chunk_id, quote = cite or retrieved(services)
+    args = dict(recommendation="DENY", confidence=0.8,
                 rationale="Shoulder MRI needs prior authorization and none is on file.",
-                policy_citations=[{"chunk_id": chunk_id, "quote": "MRI requires prior authorization"}],
-                checks=CHECKS_DENY_PA)
+                policy_citations=[{"chunk_id": chunk_id, "quote": quote}], checks=CHECKS_DENY_PA)
+    return call("generateRecommendation", **{**args, **over})
 
 
 def full_1012(services, final=None):
@@ -71,7 +80,7 @@ def full_1012(services, final=None):
          call("getClaimHistory", member_token=token, as_of="2026-10-20")],
         [call("searchPolicy", query="MRI prior authorization", **SEARCH),
          call("searchPolicy", query="retro authorization window", **SEARCH)],
-        [final or deny_1012()],
+        [final or deny_1012(services)],
     ]
 
 
@@ -185,7 +194,7 @@ def test_out_of_scope_attempts_are_reported(services):
 def test_pii_in_a_tool_call_blocks_the_next_llm_call(services):
     """The model put an SSN in a search query: that AI message is in the next request, so the guard stops the run."""
     leaky = [call("searchPolicy", query="member SSN 900-12-3456 coverage", **SEARCH)]
-    r = review(services, "CLM-2026-1012", scripted([call("getClaim", claim_id="CLM-2026-1012")], leaky, [deny_1012()]))
+    r = review(services, "CLM-2026-1012", scripted([call("getClaim", claim_id="CLM-2026-1012")], leaky, [deny_1012(services)]))
     assert r.status == "pii_blocked" and "SSN" in r.stop_reason
     assert "900-12-3456" not in json.dumps(r.__dict__, default=str)
     assert r.recommendation["recommendation"] == "ESCALATE"
@@ -209,8 +218,8 @@ def test_unexpected_tool_exception_is_not_passed_to_the_model(services, monkeypa
     def boom(*a, **k):
         raise KeyError("internal detail")
 
+    llm = scripted([call("getClaim", claim_id="CLM-2026-1012")], [deny_1012(services)])
     monkeypatch.setattr(tools_mod, "_load_claim", boom)
-    llm = scripted([call("getClaim", claim_id="CLM-2026-1012")], [deny_1012()])
     r = review(services, "CLM-2026-1012", llm)
     assert r.tool_log[0] == {"tool": "getClaim", "outcome": "tool_failed"}
     assert "internal detail" not in llm.seen[1][-1].content
@@ -226,3 +235,124 @@ def test_live_review_produces_a_valid_recommendation(services):
     assert r.status == "completed", (r.status, r.stop_reason, r.tool_log)
     assert r.recommendation["origin"] == "agent" and r.recommendation["policy_citations"]
     assert r.tool_log[0]["tool"] == "getClaim"
+
+
+# ------------------------------------------- provider-side tool-call rejection
+
+
+class ProviderRejected(Exception):
+    """Shaped like Groq's 400 tool_use_failed: the body echoes the generated arguments."""
+
+    status_code = 400
+
+    def __init__(self):
+        super().__init__("Error code: 400 - failed_generation: SSN 900-12-3456")
+        self.body = {"error": {"code": "tool_use_failed", "message": (
+            "Tool call validation failed: parameters for tool generateRecommendation did not match schema: "
+            "errors: [missing properties: 'rationale']"), "failed_generation": '{"note": "SSN 900-12-3456"}'}}
+
+
+class RejectsOnce(Scripted):
+    """The provider refuses the model's first generateRecommendation; the retry goes through."""
+
+    rejected: int = 0
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        if self.rejected == 0 and len(self.seen) == 3:  # 4th call: after getClaim, customer+history, searches
+            self.rejected += 1
+            self.seen.append(list(messages))
+            raise ProviderRejected()
+        return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+
+def test_provider_rejected_tool_call_is_explained_and_retried(services):
+    llm = RejectsOnce(messages=iter([AIMessage(content="", tool_calls=t) for t in full_1012(services)]), seen=[],
+                      callbacks=[PiiGuard()])
+    r = review(services, "CLM-2026-1012", llm)
+    assert r.status == "completed" and r.recommendation["recommendation"] == "DENY"
+    told = llm.seen[-1][-1].content
+    assert "rejected before it ran (missing required fields: rationale)" in told
+    assert "900-12-3456" not in told and "failed_generation" not in told  # the provider's text is never passed on
+    assert {"event": "tool_call_rejected", "tool": "generateRecommendation"} in r.events
+
+
+def test_error_reason_has_the_status_code_only():
+    from orchestrator.agent.graph import _error_name, rejected_tool_call
+
+    assert _error_name(ProviderRejected()) == "ProviderRejected 400"
+    assert _error_name(RuntimeError("x")) == "RuntimeError"
+    assert rejected_tool_call(ProviderRejected()) == ("generateRecommendation", ["rationale"])
+    assert rejected_tool_call(RuntimeError("tool_use_failed")) is None
+
+
+def test_a_passage_is_sent_in_full_only_once(services):
+    ctx = ClaimContext(claim_id="CLM-2026-1012", reviewer="alice", clients=clients(services))
+    first = json.loads(search_policy.invoke({"query": "MRI prior authorization", **SEARCH}, config=run_config(ctx)))
+    again = json.loads(search_policy.invoke({"query": "MRI prior authorization", **SEARCH}, config=run_config(ctx)))
+    assert all("quote" in r for r in first["results"])
+    assert again["results"] == [{"chunk_id": r["chunk_id"], "citation": r["citation"], "already_returned": True}
+                                for r in first["results"]]
+    assert all(r["text"] for s in ctx.searches for r in s["results"])  # evidence keeps the text for the checks
+
+
+def test_tool_results_reach_the_model_as_plain_text_not_escapes(services):
+    """Live, the model misread an escaped en dash in '99202-99215' and quoted '99202-399215'."""
+    ctx = ClaimContext(claim_id="CLM-2026-1012", reviewer="alice", clients=clients(services))
+    out = search_policy.invoke({"query": "MRI prior authorization", **SEARCH}, config=run_config(ctx))
+    assert "§" in out  # the section sign itself
+    assert r"\u00a7" not in out and r"\u2013" not in out  # not its JSON escape
+
+
+# ------------------------------------------------------------- rate limits
+
+
+class TooManyRequests(Exception):
+    status_code = 429
+
+    def __init__(self, retry_after="7"):
+        super().__init__("Rate limit reached for org_x on tokens per minute")
+        self.response = type("R", (), {"headers": {"retry-after": retry_after}})()
+
+
+class RateLimited(Scripted):
+    """Raises 429 `times` times on the first call, then plays back normally."""
+
+    times: int = 0
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        if self.times > 0:
+            self.times -= 1
+            raise TooManyRequests()
+        return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+
+def test_rate_limit_is_waited_out_not_escalated(services, monkeypatch):
+    from orchestrator.agent import graph as graph_mod
+
+    waits = []
+    monkeypatch.setattr(graph_mod, "_sleep", waits.append)
+    llm = RateLimited(messages=iter([AIMessage(content="", tool_calls=t) for t in full_1012(services)]), seen=[], times=2)
+    r = review(services, "CLM-2026-1012", llm)
+    assert r.status == "completed" and waits == [7.0, 7.0]  # the provider's retry-after
+    assert r.events.count({"event": "rate_limited", "wait_s": "7"}) == 2
+
+
+def test_rate_limit_that_does_not_clear_ends_safely(services, monkeypatch):
+    from orchestrator.agent import graph as graph_mod
+
+    waits = []
+    monkeypatch.setattr(graph_mod, "_sleep", waits.append)
+    llm = RateLimited(messages=iter([]), seen=[], times=99)
+    r = review(services, "CLM-2026-1012", llm)
+    assert (r.status, r.stop_reason) == ("llm_error", "TooManyRequests 429")
+    assert len(waits) == graph_mod.RATE_LIMIT_WAITS and r.recommendation["origin"] == "system"
+    assert "org_x" not in json.dumps(r.__dict__, default=str)
+
+
+def test_rate_limit_wait_is_capped_and_413_is_not_retried():
+    from orchestrator.agent.graph import MAX_RATE_LIMIT_WAIT_S, rate_limit_wait
+
+    assert rate_limit_wait(TooManyRequests("3600")) == MAX_RATE_LIMIT_WAIT_S
+    assert rate_limit_wait(TooManyRequests("soon")) == 20.0
+    too_big = type("E", (Exception,), {"status_code": 413})()
+    assert rate_limit_wait(too_big) is None and rate_limit_wait(RuntimeError()) is None

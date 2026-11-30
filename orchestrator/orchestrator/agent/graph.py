@@ -1,7 +1,9 @@
-"""The claim review loop (Step 2.4).
+"""The claim review loop (Steps 2.4, 2.5).
 
-    START → agent ⇄ tools → finalize → END
-                 ↘ nudge ↗
+    START → agent → tools → phi_guard_in → agent …           (data tools)
+                                  └→ validate_output → policy_rules → finalize → END
+                                          └→ agent (citation problems, ≤ 2 retries)
+            agent → nudge → agent                            (text reply, once)
 
     from orchestrator.agent.graph import run_review
     result = run_review("CLM-2026-1012", reviewer="alice")
@@ -13,17 +15,22 @@
 - Limits: at most 8 data tool calls (getClaim, getCustomer, getClaimHistory,
   searchPolicy) and 3 generateRecommendation attempts, counted per call
   (parallel calls too). A turn that would go over is not run.
-- finalize: copies the result into the graph state as plain JSON, so Steps
-  2.5/2.6 can work from state (checkpointed) rather than from the run context.
+- Guard nodes (guards.py): phi_guard_in re-scans tool results for PII before
+  the LLM sees them; validate_output checks every citation and quote against
+  this run's searches; policy_rules applies the escalation rules in code.
+- finalize: copies the result into the graph state as plain JSON, so Step
+  2.6 can work from state (checkpointed) rather than from the run context.
 - If the agent doesn't finish (budget, no recommendation, PII blocked, LLM
-  error), code writes an ESCALATE recommendation (origin "system") naming
-  the reason. Every claim reaches the reviewer's queue; none is guessed.
+  error, unverifiable citations, PII in its output), code writes an ESCALATE
+  recommendation (origin "system") naming the reason. Every claim reaches the
+  reviewer's queue; none is guessed.
 - Nothing here changes a claim. Every recommendation is PENDING_REVIEW.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Annotated, Any, Literal, TypedDict
@@ -37,17 +44,77 @@ from langgraph.prebuilt import ToolNode
 
 from ..llm import LLMSettings, PiiBlockedError, get_llm
 from ..tracing import traced
-from .clients import ServiceClients
+from . import guards
+from .clients import ServiceClients, ToolError
+from .guards import FINAL_TOOL
 from .prompts import human_message
 from .schemas import RecommendationDraft
-from .tools import TOOLS, ClaimContext, _ctx, make_recommendation, run_config
+from .tools import TOOLS, ClaimContext, _ctx, _load_claim, make_recommendation, run_config
 
 MAX_DATA_CALLS = 8
-MAX_RECOMMENDATION_ATTEMPTS = 3
-RECURSION_LIMIT = 40
-FINAL_TOOL = "generateRecommendation"
+MAX_RECOMMENDATION_ATTEMPTS = 3  # the first draft plus 2 retries, whichever check rejects it
+MAX_TOOL_CALL_REJECTIONS = 2  # tool calls the provider refused (schema mismatch) before the run stops
+RECURSION_LIMIT = 50
+_TOOL_NAMES = {t.name for t in TOOLS}
 
-RunStatus = Literal["completed", "tool_budget_exceeded", "no_recommendation", "pii_blocked", "llm_error", "step_limit"]
+
+def _error_name(exc: Exception) -> str:
+    """Exception class and HTTP status only, e.g. 'APIStatusError 413'. Never the message."""
+    status = getattr(exc, "status_code", None)
+    return f"{type(exc).__name__} {status}" if isinstance(status, int) else type(exc).__name__
+
+
+def rejected_tool_call(exc: Exception) -> tuple[str, list[str]] | None:
+    """(tool, missing field names) if the provider refused the model's tool call as not matching
+    the schema (Groq/OpenAI 400 'tool_use_failed'). Only names from our own schemas are returned."""
+    body = getattr(exc, "body", None)
+    err = body.get("error", body) if isinstance(body, dict) else None
+    if not isinstance(err, dict) or err.get("code") != "tool_use_failed":
+        return None
+    msg = str(err.get("message", ""))
+    m = re.search(r"parameters for tool (\w+)", msg)
+    tool = m.group(1) if m and m.group(1) in _TOOL_NAMES else FINAL_TOOL
+    fields = set(RecommendationDraft.model_fields) if tool == FINAL_TOOL else set()
+    missing = [f for f in re.findall(r"missing properties?: ?\[?'?(\w+)", msg) + re.findall(r"'(\w+)'", msg) if f in fields]
+    return tool, list(dict.fromkeys(missing))
+
+
+RATE_LIMIT_WAITS = 3  # per LLM call
+MAX_RATE_LIMIT_WAIT_S = 60.0
+_sleep = time.sleep  # replaced in tests
+
+
+def rate_limit_wait(exc: Exception) -> float | None:
+    """Seconds to wait if the provider said 'too many requests' (429), else None.
+    Uses its retry-after header when present. A 413 (one request too large) is not retried."""
+    if getattr(exc, "status_code", None) != 429:
+        return None
+    headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+    try:
+        wait = float(headers.get("retry-after", 20))
+    except (TypeError, ValueError):
+        wait = 20.0
+    return min(max(wait, 1.0), MAX_RATE_LIMIT_WAIT_S)
+
+
+def _invoke_waiting_out_rate_limits(model, messages, config, ctx: ClaimContext):
+    """A rate limit is the provider's per-minute budget, not a failed review: wait and retry."""
+    for attempt in range(RATE_LIMIT_WAITS + 1):
+        try:
+            return model.invoke(messages, config)
+        except PiiBlockedError:
+            raise
+        except Exception as exc:
+            wait = rate_limit_wait(exc)
+            if wait is None or attempt == RATE_LIMIT_WAITS:
+                raise
+            ctx.events.append({"event": "rate_limited", "wait_s": f"{wait:.0f}"})
+            _sleep(wait)
+    raise AssertionError("unreachable")
+
+
+RunStatus = Literal["completed", "tool_budget_exceeded", "no_recommendation", "pii_blocked", "llm_error",
+                    "step_limit", "invalid_citation", "phi_in_output"]
 
 NUDGE = "You have not submitted a recommendation. Finish now by calling generateRecommendation."
 TOOL_FAILED = '{"error":"tool_failed"}'  # never the exception text
@@ -58,6 +125,8 @@ _INCOMPLETE = {
     "pii_blocked": "a call to the LLM was blocked because it contained personal data",
     "llm_error": "the LLM service failed",
     "step_limit": "it reached the step limit",
+    "invalid_citation": "its policy citations could not be verified against the passages it retrieved",
+    "phi_in_output": "its draft contained personal data",
 }
 
 
@@ -67,8 +136,10 @@ class ReviewState(TypedDict, total=False):
     data_calls: int
     recommendation_attempts: int
     nudged: bool
+    tool_call_rejections: int
     status: RunStatus
     stop_reason: str | None
+    claim_facts: dict[str, Any] | None  # injection / PII-in-notes / high-dollar, from claims-api by code
     # Written by finalize, plain JSON:
     recommendation: dict[str, Any] | None
     evidence: list[dict[str, Any]]
@@ -89,11 +160,29 @@ def build_graph(llm: BaseChatModel):
         if not messages:
             new = [SystemMessage(ctx.prompt.system), HumanMessage(human_message(ctx.claim_id))]
         try:
-            ai = model.invoke(messages + new, config)
+            ai = _invoke_waiting_out_rate_limits(model, messages + new, config, ctx)
         except PiiBlockedError as exc:
             return {"messages": new, "status": "pii_blocked", "stop_reason": f"PII in outgoing messages: {exc.summary}"}
         except Exception as exc:  # rate limit, timeout, provider error: never pass the message on
-            return {"messages": new, "status": "llm_error", "stop_reason": type(exc).__name__}
+            rejected = rejected_tool_call(exc)
+            rejections = state.get("tool_call_rejections", 0)
+            if rejected is None or rejections >= MAX_TOOL_CALL_REJECTIONS:
+                return {"messages": new, "status": "llm_error", "stop_reason": _error_name(exc)}
+            # The provider refused the model's own tool call (arguments did not match the schema).
+            # Tell the model which fields, never the provider's text (it echoes the generated arguments).
+            tool, missing = rejected
+            what = f"missing required fields: {', '.join(missing)}" if missing else "arguments did not match the schema"
+            ctx.events.append({"event": "tool_call_rejected", "tool": tool})
+            update = {"messages": [*new, HumanMessage(f"Your {tool} call was rejected before it ran ({what}). "
+                                                       f"Call {tool} again with every required field.")],
+                      "tool_call_rejections": rejections + 1}
+            if tool == FINAL_TOOL:
+                attempts = state.get("recommendation_attempts", 0) + 1
+                update["recommendation_attempts"] = attempts
+                if attempts >= MAX_RECOMMENDATION_ATTEMPTS:
+                    update.update(status="tool_budget_exceeded",
+                                  stop_reason=f"{attempts} recommendation attempts (max {MAX_RECOMMENDATION_ATTEMPTS})")
+            return update
 
         update: dict[str, Any] = {"messages": [*new, ai]}
         calls = getattr(ai, "tool_calls", None) or []
@@ -115,13 +204,69 @@ def build_graph(llm: BaseChatModel):
         last = state["messages"][-1]
         if isinstance(last, AIMessage) and last.tool_calls:
             return "tools"
+        if isinstance(last, HumanMessage):  # a rejected tool call was explained: let the model retry
+            return "agent"
         return "finalize" if state.get("nudged") else "nudge"
 
     def nudge(state: ReviewState) -> dict:
         return {"messages": [HumanMessage(NUDGE)], "nudged": True}
 
-    def after_tools(state: ReviewState, config) -> str:
-        return "finalize" if _ctx(config).recommendation is not None else "agent"
+    def phi_guard_in(state: ReviewState, config) -> dict:
+        ctx = _ctx(config)
+        replaced, events = guards.redact_tool_results(state.get("messages") or [])
+        ctx.events.extend(events)
+        update: dict[str, Any] = {"messages": replaced} if replaced else {}
+        if ctx.claim_facts is not None:
+            update["claim_facts"] = dict(ctx.claim_facts)
+        return update
+
+    def after_phi_guard(state: ReviewState, config) -> str:
+        return "validate_output" if _ctx(config).draft is not None else "agent"
+
+    def validate_output(state: ReviewState, config) -> dict:
+        ctx = _ctx(config)
+        draft = ctx.draft
+        assert draft is not None
+        pii = guards.pii_in_draft(draft)
+        if pii:  # no retry: the next LLM call would carry the PII (and the PiiGuard would block it)
+            ctx.draft = None
+            ctx.events.append({"event": "phi_in_output", "types": guards._counts(pii)})
+            return {"status": "phi_in_output", "stop_reason": f"PII in the draft recommendation: {guards._counts(pii)}"}
+        problems = guards.check_citations(draft, ctx.searches)
+        if not problems:
+            return {}
+        ctx.draft = None
+        ctx.events.append({"event": "invalid_citation", "problems": str(len(problems))})
+        update: dict[str, Any] = {}
+        result = guards.last_recommendation_result(state.get("messages") or [])
+        if result is not None:  # the agent sees the problems as the tool's own result
+            update["messages"] = [ToolMessage(content=guards.citation_error(problems), tool_call_id=result.tool_call_id,
+                                              name=result.name, id=result.id)]
+        if state.get("recommendation_attempts", 0) >= MAX_RECOMMENDATION_ATTEMPTS:
+            update.update(status="invalid_citation",
+                          stop_reason=f"{len(problems)} citation problem(s) after {MAX_RECOMMENDATION_ATTEMPTS} attempts")
+        return update
+
+    def after_validate(state: ReviewState, config) -> str:
+        if state.get("status"):
+            return "finalize"
+        return "policy_rules" if _ctx(config).draft is not None else "agent"
+
+    def policy_rules(state: ReviewState, config) -> dict:
+        ctx = _ctx(config)
+        draft = ctx.draft
+        assert draft is not None
+        if ctx.claim_facts is None:  # the agent never called getClaim: code looks the flags up itself
+            try:
+                _load_claim(ctx)
+            except (ToolError, KeyError, TypeError):
+                pass
+        final, applied, agent_answer = guards.apply_rules(draft, ctx.claim_facts)
+        if applied:
+            ctx.events.append({"event": "rules_applied", "rules": ",".join(applied)})
+        ctx.recommendation = make_recommendation(ctx, final, rules_applied=applied, agent_recommendation=agent_answer)
+        ctx.draft = None
+        return {"claim_facts": dict(ctx.claim_facts) if ctx.claim_facts is not None else None}
 
     def finalize(state: ReviewState, config) -> dict:
         return _finalize(state, _ctx(config))
@@ -129,12 +274,18 @@ def build_graph(llm: BaseChatModel):
     g = StateGraph(ReviewState)
     g.add_node("agent", agent)
     g.add_node("tools", ToolNode(TOOLS, handle_tool_errors=TOOL_FAILED))
+    g.add_node("phi_guard_in", phi_guard_in)
+    g.add_node("validate_output", validate_output)
+    g.add_node("policy_rules", policy_rules)
     g.add_node("nudge", nudge)
     g.add_node("finalize", finalize)
     g.add_edge(START, "agent")
-    g.add_conditional_edges("agent", after_agent, ["tools", "nudge", "finalize"])
+    g.add_conditional_edges("agent", after_agent, ["tools", "nudge", "finalize", "agent"])
     g.add_edge("nudge", "agent")
-    g.add_conditional_edges("tools", after_tools, ["agent", "finalize"])
+    g.add_edge("tools", "phi_guard_in")
+    g.add_conditional_edges("phi_guard_in", after_phi_guard, ["validate_output", "agent"])
+    g.add_conditional_edges("validate_output", after_validate, ["policy_rules", "agent", "finalize"])
+    g.add_edge("policy_rules", "finalize")
     g.add_edge("finalize", END)
     return g.compile()
 
@@ -161,16 +312,21 @@ def _finalize(state: ReviewState, ctx: ClaimContext) -> dict:
     else:
         status = status or "no_recommendation"
         reason = _INCOMPLETE.get(status, status)
-        rec = make_recommendation(ctx, RecommendationDraft(
+        draft = RecommendationDraft(
             recommendation="ESCALATE",
             confidence=0.0,
             rationale=f"Automatic escalation: the agent did not complete the review because {reason}. "
                       "A human reviewer must assess this claim.",
             checks={k: "MISSING" for k in CHECK_NAMES},
-        ), origin="system")
+        )
+        applied: list[str] = []
+        if ctx.claim_facts is not None:  # still add the flags code knows (injection, PHI in notes, high dollar)
+            draft, applied, _ = guards.apply_rules(draft, ctx.claim_facts)
+        rec = make_recommendation(ctx, draft, origin="system", rules_applied=applied)
         ctx.recommendation = rec
     return {
         "status": status,
+        "claim_facts": dict(ctx.claim_facts) if ctx.claim_facts is not None else None,
         "recommendation": rec.model_dump(mode="json"),
         "evidence": [dict(s) for s in ctx.searches],
         "events": list(ctx.events),
@@ -190,6 +346,7 @@ class ReviewResult:
     tool_log: list[dict[str, str]]
     search_ids: list[str]
     events: list[dict[str, str]]
+    claim_facts: dict[str, Any] | None = None
     usage: dict[str, int] = field(default_factory=dict)
     duration_s: float = 0.0
 
@@ -244,6 +401,7 @@ def run_review(
         tool_log=state["tool_log"] if "tool_log" in state else [],
         search_ids=[s["search_id"] for s in state.get("evidence", [])],
         events=state.get("events", []),
+        claim_facts=state.get("claim_facts"),
         usage=_usage(state.get("messages") or []),
         duration_s=round(time.perf_counter() - start, 2),
     )

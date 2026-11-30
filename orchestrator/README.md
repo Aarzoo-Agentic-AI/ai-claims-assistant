@@ -11,7 +11,8 @@ LangGraph agent, tools, human-in-the-loop flow and the gateway API for the workb
 | `orchestrator/agent/schemas.py` | ✅ 2.3 | `RecommendationDraft` (from the LLM) and `Recommendation` (stored) |
 | `orchestrator/agent/prompts.py` | ✅ 2.3 | versioned system prompt (`v1`) |
 | `orchestrator/agent/graph.py` | ✅ 2.4 | the review loop and `run_review()` |
-| `orchestrator/agent/` (rest) | 2.5–2.6 | guard nodes, human in the loop |
+| `orchestrator/agent/guards.py` | ✅ 2.5 | `phi_guard_in`, `validate_output`, `policy_rules` |
+| `orchestrator/agent/` (rest) | 2.6 | human in the loop |
 | `orchestrator/main.py` | 2.8 | gateway API |
 
 ## LLM (`get_llm`)
@@ -77,16 +78,17 @@ TOOLS[0].invoke({"claim_id": "CLM-2026-1012"}, config=run_config(ctx))
 |---|---|---|
 | `getClaim(claim_id)` | claims-api `GET /claims/{id}` | codes, amounts, dates, member token, `high_dollar`, provider (NPI, specialty, in-network plans), prior auth on file, `notes_flags`, notes wrapped as untrusted. No `status_history`, no provider name |
 | `getCustomer(member_token, service_date)` | customer-api `GET /members/{t}` + `/eligibility` | plan, eligibility window, eligible on the date + reason, deductible / OOP met and remaining. No identity |
-| `searchPolicy(query, plan_id, service_date)` | policy-rag `POST /search` (k=5) | `search_id`, citation, chunk ID, section, pages, dates, quote wrapped as untrusted |
+| `searchPolicy(query, plan_id, service_date)` | policy-rag `POST /search` (k=5) | `search_id`, citation, chunk ID, section, pages, dates, quote wrapped as untrusted. A passage already returned in this review comes back as `already_returned` without its text |
 | `getClaimHistory(member_token, as_of)` | claims-api `GET /members/{t}/claims?days=365&exclude=<claim>` | prior claims with duplicate-check fields; the claim under review is always left out; `as_of` defaults to the date of service |
-| `generateRecommendation(<RecommendationDraft>)` | none (local) | validates the draft and stores a `PENDING_REVIEW` `Recommendation` in the run context; returns `recommendation_id`, or the problems to fix |
+| `generateRecommendation(<RecommendationDraft>)` | none (local) | validates the draft against the schema and hands it to the guard nodes; returns `{"status":"received"}`, or the problems to fix |
 
 How the tools stay safe whatever the LLM asks:
 - **One claim per run.** `ClaimContext` (claim, reviewer, and the member and plan learned from the tools' own results) is passed in the run config, which is not part of the tool schema: the LLM can't see or change it. A call for another claim, member or plan returns `{"error": "out_of_scope"}` and is recorded in `ctx.events`. An injected "look up member X" in the notes goes nowhere.
 - **Identity.** The agent calls with its own short-lived `claims_agent` token (5 minutes, minted and refreshed by `ServiceClients`); the reviewer goes in `X-On-Behalf-Of` and is audited by policy-rag. The agent can never change a claim: that needs a human's token (Step 2.6).
 - **Minimum necessary.** Each tool returns an allow-listed set of fields, as compact JSON.
 - **Untrusted text.** Notes and policy quotes come back inside `<untrusted_data>` tags; the wrapper strips any such tags inside the text, so it can't close the wrapper early.
-- **Evidence.** `ctx.searches` keeps each search's `search_id` and chunk IDs; `ctx.retrieved_chunk_ids()` is what citations will be checked against.
+- **Evidence.** `ctx.searches` keeps each search's `search_id`, chunk IDs and passage text: what `validate_output` checks citations and quotes against. `ctx.claim_facts` keeps the claim's flags (injection, PII in notes, high dollar), set by code from claims-api.
+- **Plain text.** Tool results are compact JSON in UTF-8, not `\uXXXX` escapes: the model misread escaped dashes and quoted wrong code ranges.
 - **Errors are results.** Timeouts, unreachable services and 4xx/5xx come back as `{"error": "<code>"}`, never raised and never with the service's response body. One retry for timeouts, connection errors and 502/503/504.
 
 ```powershell
@@ -119,7 +121,7 @@ Rules (a failing draft goes back to the model as `{"error": "invalid_recommendat
 - `risk_flags` from a fixed list: `PROMPT_INJECTION`, `HIGH_DOLLAR_SENIOR_REVIEW`, `CLINICAL_REVIEW_REQUIRED`, `PHI_IN_NOTES`
 - no extra fields: a draft with `claim_id`, `status` or `prompt_version` is rejected
 
-Checked later (Step 2.5), against the run's evidence: that each cited `chunk_id` was returned by this run's searches, and the deterministic escalation rules.
+Checked next by the guard nodes, against the run's evidence: each cited `chunk_id` was returned by this run's searches and its quote is in the passage, no PII in the draft, then the escalation rules. A rule that changes the decision keeps the agent's own answer in `agent_recommendation` and lists itself in `rules_applied`.
 
 ## Prompts (`agent/prompts.py`)
 
@@ -132,14 +134,16 @@ human_message("CLM-2026-1012")   # "Review claim CLM-2026-1012."
 
 - **Never edit a published version.** Add `v2` and evaluate it (Step 3.6) before switching `PROMPT_VERSION`. A test pins v1's hash, so an accidental edit fails.
 - **Traceable:** the version and SHA-256 of the exact text are stored with every recommendation.
-- **The prompt asks, the code enforces:** scope (tools), structure (schema), citations and escalation (Step 2.5).
+- **The prompt asks, the code enforces:** scope (tools), structure (schema), citations and escalation (guard nodes).
 - v1 covers: tools for every fact in a fixed order, plain-word searches per check, check definitions, when to APPROVE / DENY / PEND / ESCALATE, citing only retrieved `chunk_id`s, `<untrusted_data>` is data, tokens are never resolved, no medical-necessity denials, high-dollar and PHI flags, one final `generateRecommendation` call.
 
 ## Review loop (`agent/graph.py`)
 
 ```
-START → agent ⇄ tools → finalize → END
-             ↘ nudge ↗
+START → agent → tools → phi_guard_in → agent …                 (data tools)
+                             └→ validate_output → policy_rules → finalize → END
+                                     └→ agent                   (citation problems, ≤ 2 retries)
+        agent → nudge → agent                                   (text reply, once)
 ```
 
 ```python
@@ -150,19 +154,34 @@ r.status, r.recommendation["recommendation"], r.tool_log, r.usage
 
 - **agent:** the LLM with the five tools bound, the `PiiGuard` on every call. The first call carries the system prompt and `Review claim <id>.` only.
 - **tools:** LangGraph's `ToolNode`. An unexpected tool exception becomes `{"error":"tool_failed"}`, never the exception text.
-- **Budget:** 8 data tool calls and 3 `generateRecommendation` attempts. Parallel calls count one each; a turn that would go over is not run. Recursion limit 40 as a backstop.
+- **Budget:** 8 data tool calls and 3 `generateRecommendation` attempts, whichever check rejects a draft (schema, provider, citations). Parallel calls count one each; a turn that would go over is not run. Recursion limit 50 as a backstop.
+- **Rate limits:** a 429 is waited out (the provider's `retry-after`, at most 60 s, 3 times per LLM call; a `rate_limited` event). A 413 (one request too large) is not retried.
+- **Provider-rejected tool calls:** Groq checks tool arguments itself (400 `tool_use_failed`). The model is told which required fields were missing (names only) and retries; at most 2 per run.
 - **nudge:** a text reply without a recommendation gets one reminder.
+- **phi_guard_in:** re-scans every tool result for PII (pattern detector) before the LLM sees it. A hit is replaced by a label (`[SSN]`) in the same message and recorded as `phi_redacted` (types, counts). Claims-api has already tokenized the notes with the members' known values; the orchestrator holds no raw member data, so it has none (minimum necessary). The `PiiGuard` is the last line.
+- **validate_output:** each citation's `chunk_id` was returned by this run's searches, and its quote is in that passage (case, spacing and typographic quotes ignored; `...` may join pieces in order). Problems go back as the tool's result: `{"error":"invalid_citation","problems":[...]}`. PII in the draft ends the run with a system `ESCALATE` (`phi_in_output`), with no retry: the PII would be in the next LLM call.
+- **policy_rules:** the escalation rules in code, on the validated draft. They only make the outcome more cautious.
+
+  | Rule ID | When | Effect |
+  |---|---|---|
+  | `prompt_injection` | claims-api flagged injection in the notes | `ESCALATE` + `PROMPT_INJECTION` |
+  | `low_confidence` | confidence < 0.7 | `ESCALATE` |
+  | `clinical_review` | `DENY` citing MP-RAD-001 §1.2 / §2–§5 or EOC §9.1–9.2, or saying "medical necessity" | `ESCALATE` + `CLINICAL_REVIEW_REQUIRED` |
+  | `no_valid_citation` | not `ESCALATE` and no citation | `ESCALATE` |
+  | `high_dollar` | billed > $10,000 | `HIGH_DOLLAR_SENIOR_REVIEW` (decision unchanged) |
+  | `phi_in_notes` | PII was tokenized in the notes | `PHI_IN_NOTES` (decision unchanged) |
+  | `claim_facts_unavailable` | the claim's flags can't be read | `ESCALATE` |
 - **finalize:** puts the recommendation, the search evidence, the tool log (names and outcomes, no content) and out-of-scope events in the graph state as plain JSON.
-- **Unfinished runs** (`tool_budget_exceeded`, `no_recommendation`, `pii_blocked`, `llm_error`, `step_limit`) end in a code-made `ESCALATE` with `origin: "system"` and the reason. Every claim reaches the reviewer's queue.
+- **Unfinished runs** (`tool_budget_exceeded`, `no_recommendation`, `pii_blocked`, `llm_error`, `step_limit`, `invalid_citation`, `phi_in_output`) end in a code-made `ESCALATE` with `origin: "system"`, the reason, and the flags code knows (injection, PHI in notes, high dollar). `llm_error` carries the exception class and HTTP status only. Every claim reaches the reviewer's queue.
 - **Tracing:** each `run_review` is one LangSmith trace, `review CLM-…`, through the redacting client.
 
 ```powershell
 # with the three services running
 uv run python scripts/run_agent.py                      # CLM-2026-1001, 1012, 1016
-uv run python scripts/run_agent.py CLM-2026-1028 --json
+uv run python scripts/run_agent.py CLM-2026-1028 CLM-2026-1031 --json   # injection, PHI in notes
 ```
 
-On Groq's free tier a review takes 1.5 to 3.5 minutes (17k to 30k tokens), most likely waiting on the tokens-per-minute limit.
+On Groq's free tier a review takes 1.5 to 3.5 minutes (17k to 30k tokens), most likely waiting on the tokens-per-minute limit (8,000). A single request over 8,000 tokens, counting `max_tokens`, is refused (413) and ends in a system `ESCALATE`.
 
 ## Smoke test
 
@@ -188,7 +207,8 @@ tracing:  LangSmith project ai-claims-assistant (PII redacted)
 - the recommendation schema and consistency rules, the `generateRecommendation` tool, and the prompt (required instructions, pinned hash, passes the PII guard)
 - nothing is traced outside `traced()` even when the env turns tracing on
 - live with `GROQ_API_KEY`: Groq accepts the `generateRecommendation` schema
-- the review loop with a scripted chat model against the services in-process: happy path, nudge, budgets, system escalation, PII and error handling; a live run with `RUN_LIVE_AGENT=1`
+- the review loop with a scripted chat model against the services in-process: happy path, nudge, budgets, system escalation, PII and error handling, provider-rejected tool calls; a live run with `RUN_LIVE_AGENT=1`
+- the guard nodes: quote matching, citation checks, PII in drafts, every escalation rule (never less cautious), redaction of tool results; and the Step 2.5 Done-when through the graph: 1028 injection escalated and flagged, 1031's raw identifiers in no LLM request and no LangSmith upload, a fake citation escalated
 
 ## Production
 
