@@ -4,7 +4,7 @@ A human-in-the-loop AI agent that helps adjusters review healthcare claims. It g
 
 - **Timebox:** 2–3 days, local only
 - **Data:** synthetic only, never real PHI
-- **Status:** Day 1 done (Steps 1.1–1.7, checkpoint passed). Day 2: Steps 2.1–2.3 done. Next: Step 2.4 (LangGraph loop)
+- **Status:** Day 1 done (Steps 1.1–1.7, checkpoint passed). Day 2: Steps 2.1–2.4 done. Next: Step 2.5 (guardrail nodes)
 
 ---
 
@@ -296,10 +296,24 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 - [x] Tests (no keys needed): no citations rejected; bad values, extra fields, malformed chunk IDs; consistency rules; citation parts from the chunk ID; every answer-key citation expressible; tool stores run fields and returns value-free problems; prompt contains the required instructions, hash pinned, passes `PiiGuard`; unknown version fails. Live (with `GROQ_API_KEY`): Groq accepts the tool schema ✅
 - **Done when:** the schema rejects a recommendation with no citations. ✅
 
-#### Step 2.4 — Basic LangGraph loop (60 min)
-- [ ] `graph.py`: `START → agent ⇄ tools → END` using `ToolNode`, with at most 8 tool calls
-- [ ] Run it on 3 claims from a script
-- **Done when:** each run calls the tools, produces a valid recommendation and shows the full trace in LangSmith.
+#### Step 2.4 — Basic LangGraph loop (60 min) ✅
+- [x] `graph.py`: `START → agent ⇄ tools → finalize → END` using `ToolNode`, with at most 8 tool calls
+  - Budget: 8 data tool calls (getClaim, getCustomer, getClaimHistory, searchPolicy) plus up to 3 `generateRecommendation` attempts, so a rejected draft can still be fixed. Parallel calls count one each; a turn that would go over is not run. A recursion limit (40) is the backstop
+  - A text reply without a recommendation gets one nudge. After a successful `generateRecommendation` the run ends with no extra LLM turn
+  - `finalize` copies the recommendation, search evidence, tool log (names and outcomes only) and out-of-scope events into the graph state as plain JSON, ready for the Step 2.6 checkpointer
+  - When the agent doesn't finish (budget, no recommendation, `PiiGuard` block, LLM error), code writes an `ESCALATE` recommendation with `origin: "system"` and the reason, still `PENDING_REVIEW`. Every claim reaches the queue; none is guessed. Error text from the LLM or a tool is never passed on
+  - `run_review(claim_id, reviewer)` runs the graph inside `traced()` (one redacted LangSmith trace per claim) and returns status, recommendation, tool log, search IDs, token usage and duration
+- [x] Run it on 3 claims from a script: `scripts/run_agent.py` (default CLM-2026-1001, 1012, 1016)
+- [x] Tests (13, scripted chat model against the three services in-process): happy path, first call carries only the prompt and claim ID, state is plain JSON, a rejected draft fixed in the loop, nudge, system escalation, data and recommendation budgets, parallel calls counted, out-of-scope reported, PII in a tool call blocks the next LLM call, LLM error and tool exception text never passed on, claim still `SUBMITTED`. Live test opt-in (`RUN_LIVE_AGENT=1`)
+- **Done when:** each run calls the tools, produces a valid recommendation and shows the full trace in LangSmith. ✅ Groq `openai/gpt-oss-120b`, all three match the answer key:
+
+  | Claim | Tools | Result | Cites | Tokens in/out | Time |
+  |---|---|---|---|---|---|
+  | 1001 clean visit | 6 | APPROVE 0.90 | PRIOR-AUTH-LIST-2026 §3, GOLD-PPO-EOC-2026 §7.2 | 17.5k / 1.5k | 81 s |
+  | 1012 MRI, no PA | 8 | DENY 0.92 (prior_auth FAIL) | PRIOR-AUTH-LIST-2026 §2.1, BRONZE-EPO-EOC-2026 §7.4 | 29.9k / 1.7k | 215 s |
+  | 1016 duplicate | 7 | DENY 0.95 (duplicate FAIL) | SILVER-PPO-EOC-2026 §7.3 (+3) | 23.6k / 1.6k | 174 s |
+
+  Traces were sent through the redacting client (the key is write-only, so check them in the LangSmith UI). The time is most likely waiting on Groq's free-tier tokens-per-minute limit: each LLM call resends the whole conversation. 1012 didn't cite §1.4 (retro window) though its rationale covers it; citation quality is measured in Step 3.6.
 
 #### Step 2.5 — Guardrail nodes (60 min)
 - [ ] `phi_guard_in`: wraps claim notes with `wrap_untrusted()`, flags injection with `scan_injection()`, runs `shared/sanitization` (token mode, with the member's known name/address added via `add_known_values`). Presidio is optional.
@@ -435,6 +449,7 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 | Raw identifiers leak into traces | Tokenize before the LLM; enable LangSmith masking |
 | Running five processes locally is fiddly | Add a `scripts/dev.ps1` that starts all services (optional) |
 | PDF layout changes break heading/table detection | Font thresholds in `extract.py`; tests on the real PDFs; sha256 in the manifest forces a review of any changed PDF |
+| Groq free tier: tokens-per-minute limit makes a review take 1.5 to 3.5 minutes (17k to 30k tokens each) | Fine for the POC demo; for evals (Step 3.6) use a paid tier or a provider with higher limits; trim tool output (fewer, shorter quotes) in a v2 prompt/tool change if needed |
 | Dense retrieval misses a needed section (rough check: 50% of answer-key citations in the top 5 for a one-line query) | Targeted queries per rule in the agent prompt; retrieval recall eval in Step 3.6; add hybrid BM25 + vector or a reranker if recall is low |
 | Pattern-based PII/injection detection misses cases | Known-values detection for member PII; architecture does not rely on detection alone (read-only tools, human approval) |
 

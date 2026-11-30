@@ -298,6 +298,22 @@ def get_claim_history(
     return _dump(out)
 
 
+def make_recommendation(ctx: ClaimContext, draft: RecommendationDraft, origin: str = "agent") -> Recommendation:
+    """The stored record: the draft plus the run fields, which the LLM never sets."""
+    return Recommendation.from_draft(
+        draft,
+        recommendation_id=f"REC-{uuid.uuid4().hex[:12]}",
+        claim_id=ctx.claim_id,
+        origin=origin,
+        llm_provider=ctx.llm_provider,
+        model=ctx.model,
+        prompt_version=ctx.prompt.version,
+        prompt_sha256=ctx.prompt.sha256,
+        search_ids=[x["search_id"] for x in ctx.searches],
+        created_at=datetime.now(timezone.utc),
+    )
+
+
 def _draft_problems(exc: ValidationError) -> str:
     """Which fields are wrong and why, never the values (they may echo claim data)."""
     problems = []
@@ -315,17 +331,7 @@ def _generate_recommendation(config: RunnableConfig, **draft: Any) -> str:
         d = RecommendationDraft.model_validate(draft)
     except ValidationError as exc:  # args are validated by the tool already; this is a backstop
         return _draft_problems(exc)
-    rec = Recommendation.from_draft(
-        d,
-        recommendation_id=f"REC-{uuid.uuid4().hex[:12]}",
-        claim_id=ctx.claim_id,
-        llm_provider=ctx.llm_provider,
-        model=ctx.model,
-        prompt_version=ctx.prompt.version,
-        prompt_sha256=ctx.prompt.sha256,
-        search_ids=[x["search_id"] for x in ctx.searches],
-        created_at=datetime.now(timezone.utc),
-    )
+    rec = make_recommendation(ctx, d)
     ctx.recommendation = rec
     return _dump({"recommendation_id": rec.recommendation_id, "status": rec.status})
 

@@ -36,6 +36,20 @@ class HashEmbedder:
         return out
 
 
+@pytest.fixture(autouse=True)
+def no_tracing(monkeypatch):
+    """Tracing off for every orchestrator test, whatever .env says (the services load it at
+    import). test_tracing.py turns it on with fake keys and an offline transport."""
+    from orchestrator import tracing
+
+    monkeypatch.setenv("LANGSMITH_TRACING", "false")
+    for v in ("LANGSMITH_API_KEY", "LANGCHAIN_API_KEY", "LANGCHAIN_TRACING_V2", "LANGCHAIN_TRACING"):
+        monkeypatch.delenv(v, raising=False)
+    tracing._reset_for_tests()
+    yield
+    tracing._reset_for_tests()
+
+
 @pytest.fixture(scope="session")
 def services(tmp_path_factory):
     """{"claims"|"customer"|"policy": TestClient, "tokens": {member_id: token}, "audit": {service: path}}"""

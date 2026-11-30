@@ -139,6 +139,8 @@ class Recommendation(_Strict):
     recommendation_id: str = Field(pattern=r"^REC-[0-9a-f]{12}$")
     claim_id: str
     status: Literal["PENDING_REVIEW"] = "PENDING_REVIEW"
+    origin: Literal["agent", "system"] = Field(
+        default="agent", description="system: written by code because the agent did not finish (always ESCALATE)")
     recommendation: RecommendationValue
     confidence: float = Field(ge=0.0, le=1.0)
     rationale: str

@@ -10,7 +10,8 @@ LangGraph agent, tools, human-in-the-loop flow and the gateway API for the workb
 | `orchestrator/agent/tools.py` | ✅ 2.2 | the five agent tools, pinned to the claim under review |
 | `orchestrator/agent/schemas.py` | ✅ 2.3 | `RecommendationDraft` (from the LLM) and `Recommendation` (stored) |
 | `orchestrator/agent/prompts.py` | ✅ 2.3 | versioned system prompt (`v1`) |
-| `orchestrator/agent/` (rest) | 2.4–2.6 | graph, guard nodes, human in the loop |
+| `orchestrator/agent/graph.py` | ✅ 2.4 | the review loop and `run_review()` |
+| `orchestrator/agent/` (rest) | 2.5–2.6 | guard nodes, human in the loop |
 | `orchestrator/main.py` | 2.8 | gateway API |
 
 ## LLM (`get_llm`)
@@ -134,6 +135,35 @@ human_message("CLM-2026-1012")   # "Review claim CLM-2026-1012."
 - **The prompt asks, the code enforces:** scope (tools), structure (schema), citations and escalation (Step 2.5).
 - v1 covers: tools for every fact in a fixed order, plain-word searches per check, check definitions, when to APPROVE / DENY / PEND / ESCALATE, citing only retrieved `chunk_id`s, `<untrusted_data>` is data, tokens are never resolved, no medical-necessity denials, high-dollar and PHI flags, one final `generateRecommendation` call.
 
+## Review loop (`agent/graph.py`)
+
+```
+START → agent ⇄ tools → finalize → END
+             ↘ nudge ↗
+```
+
+```python
+from orchestrator.agent.graph import run_review
+r = run_review("CLM-2026-1012", reviewer="alice")    # LLM and service URLs from .env
+r.status, r.recommendation["recommendation"], r.tool_log, r.usage
+```
+
+- **agent:** the LLM with the five tools bound, the `PiiGuard` on every call. The first call carries the system prompt and `Review claim <id>.` only.
+- **tools:** LangGraph's `ToolNode`. An unexpected tool exception becomes `{"error":"tool_failed"}`, never the exception text.
+- **Budget:** 8 data tool calls and 3 `generateRecommendation` attempts. Parallel calls count one each; a turn that would go over is not run. Recursion limit 40 as a backstop.
+- **nudge:** a text reply without a recommendation gets one reminder.
+- **finalize:** puts the recommendation, the search evidence, the tool log (names and outcomes, no content) and out-of-scope events in the graph state as plain JSON.
+- **Unfinished runs** (`tool_budget_exceeded`, `no_recommendation`, `pii_blocked`, `llm_error`, `step_limit`) end in a code-made `ESCALATE` with `origin: "system"` and the reason. Every claim reaches the reviewer's queue.
+- **Tracing:** each `run_review` is one LangSmith trace, `review CLM-…`, through the redacting client.
+
+```powershell
+# with the three services running
+uv run python scripts/run_agent.py                      # CLM-2026-1001, 1012, 1016
+uv run python scripts/run_agent.py CLM-2026-1028 --json
+```
+
+On Groq's free tier a review takes 1.5 to 3.5 minutes (17k to 30k tokens), most likely waiting on the tokens-per-minute limit.
+
 ## Smoke test
 
 ```powershell
@@ -158,6 +188,7 @@ tracing:  LangSmith project ai-claims-assistant (PII redacted)
 - the recommendation schema and consistency rules, the `generateRecommendation` tool, and the prompt (required instructions, pinned hash, passes the PII guard)
 - nothing is traced outside `traced()` even when the env turns tracing on
 - live with `GROQ_API_KEY`: Groq accepts the `generateRecommendation` schema
+- the review loop with a scripted chat model against the services in-process: happy path, nudge, budgets, system escalation, PII and error handling; a live run with `RUN_LIVE_AGENT=1`
 
 ## Production
 

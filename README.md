@@ -97,6 +97,16 @@ uv run python scripts/tools_smoke.py CLM-2026-1012 --query "MRI prior authorizat
 
 It calls `getClaim`, `getCustomer`, `getClaimHistory` and `searchPolicy` the way the agent will (no LLM) and prints what each returns: no prior auth on file, Bronze plan, eligible, no history, and `PRIOR-AUTH-LIST-2026 §2.1` first. Try `CLM-2026-1028` to see injected notes flagged and wrapped as untrusted data.
 
+### 3d. Run the agent (Day 2)
+
+With the three services running and `GROQ_API_KEY` set:
+
+```powershell
+uv run python scripts/run_agent.py            # CLM-2026-1001, 1012, 1016
+```
+
+For each claim it prints the tools called, the recommendation (decision, confidence, checks, citations, flags) and token use, with the answer key's expected result for comparison. Every recommendation is `PENDING_REVIEW`; no claim is changed. With LangSmith configured, each review is one trace named `review CLM-…`, PII redacted. On Groq's free tier a review takes 1.5 to 3.5 minutes.
+
 ### 4. Get a login token and a member token
 
 **Login token (JWT).** Valid for 60 minutes; add `--ttl 480` for longer.
