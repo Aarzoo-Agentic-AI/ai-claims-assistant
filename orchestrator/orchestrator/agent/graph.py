@@ -413,6 +413,7 @@ def start_review(
     model: str | None = None,
     audit: AuditLog | None = None,
     reviewer_role: str | None = None,
+    thread_id: str | None = None,  # set by the API so it can answer before the run starts
 ) -> ReviewResult:
     """Review one claim and pause for a human (human_review). Never changes the claim.
 
@@ -429,7 +430,7 @@ def start_review(
     ctx = ClaimContext(claim_id=claim_id, reviewer=reviewer, clients=clients, llm_provider=llm_provider, model=model,
                        audit=audit if audit is not None else auditing.open_audit(), reviewer_role=reviewer_role)
     graph = build_graph(llm, checkpointer)
-    thread_id = str(uuid.uuid4())
+    thread_id = thread_id or str(uuid.uuid4())
     run_id = uuid.uuid4()  # the LangSmith trace's ID, so the audit row points at it
     config = run_config(ctx, recursion_limit=RECURSION_LIMIT, run_name="claim-review", run_id=run_id,
                         tags=["claim-review", f"prompt:{ctx.prompt.version}"], configurable={"thread_id": thread_id})

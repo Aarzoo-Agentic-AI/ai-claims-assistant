@@ -14,7 +14,7 @@ LangGraph agent, tools, human-in-the-loop flow and the gateway API for the workb
 | `orchestrator/agent/guards.py` | ✅ 2.5 | `phi_guard_in`, `validate_output`, `policy_rules` |
 | `orchestrator/agent/auditing.py` | ✅ 2.7 | `agent_analysis` and `human_decision` audit rows |
 | `orchestrator/agent/hitl.py` | ✅ 2.6 | `human_review` (interrupt), `apply_decision` (reviewer's JWT), SQLite checkpointer |
-| `orchestrator/main.py` | 2.8 | gateway API |
+| `orchestrator/main.py` | ✅ 2.8 | the workbench API (FastAPI :8000) |
 
 ## LLM (`get_llm`)
 
@@ -229,6 +229,31 @@ uv run python scripts/decide.py <thread_id> DENY "No PA on file." --as bob --rol
 uv run python scripts/decide.py <thread_id> APPROVE "Reviewed." --as sam --role senior_adjuster   # high-dollar
 ```
 
+## API (`main.py`, Step 2.8)
+
+```powershell
+uv run uvicorn orchestrator.main:app --port 8000 --reload      # Swagger: http://localhost:8000/docs
+```
+
+Needs `JWT_SECRET`, `AUDIT_KEY` and (for login) `DEV_LOGIN=true` in `.env`, and the three services running. The LLM is built on the first review, so a missing key fails that review (`llm_not_configured`), not the startup.
+
+| Route | Who (`guardrails.rbac`) | What |
+|---|---|---|
+| `POST /auth/login` `{username}` | anyone, `DEV_LOGIN=true` only | 30-minute JWT for a demo user: `alice`/`bob` adjuster, `sam` senior_adjuster, `carol` clinical_reviewer, `ada` auditor. The role comes from the user, never the request |
+| `GET /claims?status=&limit=` | adjuster, senior, clinical_reviewer, auditor | claims-api queue, with your token |
+| `GET /claims/{id}` | same | claim detail; adjuster roles also get `member_contact` (customer-api `/pii`, audited, never the SSN) |
+| `POST /agent/run/{claim_id}` | adjuster, senior | 202 `{thread_id, poll}`; the review runs in the background (2 at once, 10 in flight, one per claim) |
+| `GET /agent/{thread_id}` | reviewer roles, auditor | `queued` / `running` / `awaiting_decision` (+ recommendation, `review`) / `decided` (+ `decision`) / `failed` (+ `error` code) |
+| `POST /agent/{thread_id}/resume` `{action, reason}` | adjuster, senior | the decision, with your token; 403/409 keep claims-api's reason and the review keeps waiting |
+| `GET /audit?claim_id=` | auditor | the claim's audit rows and the chain check; the read is audited |
+
+**In Swagger:** `POST /auth/login` with `{"username": "alice"}` → copy `access_token` → **Authorize** → `POST /agent/run/CLM-2026-1012` → `GET /agent/{thread_id}` until `awaiting_decision` → `POST /agent/{thread_id}/resume` `{"action": "DENY", "reason": "No PA on file."}` → log in as `ada`, Authorize again → `GET /audit?claim_id=CLM-2026-1012`.
+
+- **Your token is forwarded** for the queue, the claim, the PII and the decision: each service checks and audits you. The agent uses its own `claims_agent` token for its tools.
+- **Errors:** a service's 4xx keeps its status and reason; anything else is 502/503 with the service name only. A failed review reports a code, never the exception.
+- **CORS:** `http://localhost:3000` only, no cookies. Every response is `no-store`.
+- **Shutdown:** Ctrl+C waits for a running review to finish; press it again to stop at once (the review is lost, the claim unchanged).
+
 ## Smoke test
 
 ```powershell
@@ -254,6 +279,7 @@ tracing:  LangSmith project ai-claims-assistant (PII redacted)
 - nothing is traced outside `traced()` even when the env turns tracing on
 - live with `GROQ_API_KEY`: Groq accepts the `generateRecommendation` schema
 - the review loop with a scripted chat model against the services in-process: happy path, nudge, budgets, system escalation, PII and error handling, provider-rejected tool calls; a live run with `RUN_LIVE_AGENT=1`
+- the API (`test_api.py`): demo logins only, role grid for every route, claim view with and without PII, run → poll → resume → audit, high-dollar refusal, one review per claim, 429, fail-safe when the analysis can't be audited, CORS, no internals in errors
 - the audit trail (`test_hitl.py`): an analysis and a decision in one chain with claims-api's rows, editing one breaks it; the analysis row; the LangSmith run ID; refused and unauthorized attempts; no pause without an analysis row; no PII in any row
 - human in the loop (`test_hitl.py`): the pause changes nothing; resume changes the claim as the token's subject; overrides; agent token, adjuster on a high-dollar claim, invalid payloads, reviewer mismatch and forged tokens refused with the run still paused; no second decision; lost-answer repeat; restart from the SQLite file; no token or raw PII in the checkpoint file
 - the guard nodes: quote matching, citation checks, PII in drafts, every escalation rule (never less cautious), redaction of tool results; and the Step 2.5 Done-when through the graph: 1028 injection escalated and flagged, 1031's raw identifiers in no LLM request and no LangSmith upload, a fake citation escalated

@@ -80,7 +80,13 @@ uv run uvicorn customer_api.main:app --port 8002 --reload   # Customer API
 uv run uvicorn policy_rag.main:app   --port 8003 --reload   # Policy RAG search (needs the index from step 2)
 ```
 
-The orchestrator (:8000) and workbench (:3000) are added on Days 2–3 (see [PLAN.md](PLAN.md)).
+Then the orchestrator API (Step 2.8), in a fourth terminal:
+
+```powershell
+uv run uvicorn orchestrator.main:app --port 8000 --reload   # Orchestrator API, Swagger at http://localhost:8000/docs
+```
+
+It needs `JWT_SECRET`, `AUDIT_KEY` and `DEV_LOGIN=true` in `.env`. In Swagger: `POST /auth/login` with `{"username": "alice"}` (or `bob`; `sam` senior adjuster, `carol` clinical reviewer, `ada` auditor), copy `access_token`, click **Authorize**, then `POST /agent/run/CLM-2026-1012`, poll `GET /agent/{thread_id}` until `awaiting_decision`, decide with `POST /agent/{thread_id}/resume`, and log in as `ada` for `GET /audit?claim_id=CLM-2026-1012`. The workbench (:3000) comes on Day 3.
 
 ### 3b. Check the LLM (Day 2)
 
@@ -236,6 +242,9 @@ uv run python -m policy_rag.prepare; uv run python -m policy_rag.index
 | `TOKEN_VAULT_KEY is not set` | Add it to `.env` (step 1) |
 | `JWT_SECRET must be set to at least 32 characters` | Add or lengthen it in `.env` (step 1) |
 | `AUDIT_KEY must be set to at least 32 characters` | Add it to `.env` (step 1) |
+| `POST /auth/login` returns 404 | Set `DEV_LOGIN=true` in `.env` and restart the orchestrator |
+| `GET /agent/{id}` says `failed` with `llm_not_configured` | Set `GROQ_API_KEY` (or your provider's key) in `.env` and restart |
+| `POST /agent/run/…` returns 409 | A review of that claim is already running; poll it with `GET /agent/{thread_id}` |
 | `verify_audit.py`: `BROKEN at row 1: contents changed` on an untouched log | `AUDIT_KEY` changed since the rows were written; restore it, or start a new log (step 6) |
 | `503 audit unavailable` | The audit database can't be written (path, permissions, disk); nothing is returned or changed until it can |
 | `customer.db not found` / `claims.db not found` | Run `seed_db.py` (step 2) |

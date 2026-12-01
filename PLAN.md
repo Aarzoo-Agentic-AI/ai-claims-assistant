@@ -4,7 +4,7 @@ A human-in-the-loop AI agent that helps adjusters review healthcare claims. It g
 
 - **Timebox:** 2–3 days, local only
 - **Data:** synthetic only, never real PHI
-- **Status:** Day 1 done (Steps 1.1–1.7, checkpoint passed). Day 2: Steps 2.1–2.7 done. Next: Step 2.8 (orchestrator API)
+- **Status:** Day 1 done (Steps 1.1–1.7, checkpoint passed). Day 2 done (Steps 2.1–2.8; the checkpoint flow verified with a scripted LLM, a live Groq run still to do). Next: Step 3.1 (Next.js scaffold)
 
 ---
 
@@ -378,18 +378,23 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 - [x] Tests: `shared/guardrails/tests/test_audit.py` (23: chain, every column covered, each kind of tampering, triggers, key required, write failure, 6 threads on 3 log objects → 120 rows, one chain); `test_hitl.py` (+6: the Done-when, the analysis row, LangSmith run ID, refused and unauthorized attempts, fail closed, no PII in any row for 1031 with PII in the reason); service tests now read rows with `entries()`. Tests use a test key and a throwaway `AUDIT_DB` (root `conftest.py`)
 - **Done when:** one analysis plus one decision produces audit rows, and editing a row makes `verify_chain()` fail. ✅ `test_one_analysis_and_one_decision_are_audited_in_one_chain`: claims-api's `claims_read`, the orchestrator's `agent_analysis`, claims-api's `claim_status_change`, the orchestrator's `human_decision`, chain OK; editing the decision row breaks it at that row. Also by hand on CLM-2026-1012 (temporary claims-api on a copy of the DB, throwaway key, scripted LLM): `verify_audit.py --claim` showed those 4 rows and `chain OK`; changing row 3's user gave `BROKEN at row 3: contents changed`
 
-#### Step 2.8 — Orchestrator API (45 min)
-- [ ] FastAPI `:8000`:
-  - `POST /auth/login`: mock JWT (`guardrails.auth.create_token`) with role `adjuster`, `senior_adjuster` or `auditor`
-  - `GET /claims`
-  - `GET /claims/{id}`: proxies claims-api; de-tokenizes for the adjuster role only
-  - `POST /agent/run/{claim_id}`: runs until the interrupt, then returns `thread_id` + recommendation (SSE streaming is optional)
-  - `POST /agent/{thread_id}/resume`
-  - `GET /audit?claim_id=`: auditor role only
-- [ ] CORS allowed for `localhost:3000` only
-- **Done when:** the full flow works from Swagger: login → run → resume → audit.
+#### Step 2.8 — Orchestrator API (45 min) ✅
+- [x] FastAPI `:8000` (`orchestrator/main.py`, `uv run uvicorn orchestrator.main:app --port 8000`), `create_app(settings, llm=, clients=, checkpointer=, audit=)` like the services:
+  - `POST /auth/login`: mock JWT (`guardrails.auth.create_token`) for a **fixed demo user**, never a chosen role: `alice`/`bob` adjuster, `sam` senior_adjuster, `carol` clinical_reviewer, `ada` auditor. No password, 30 minutes, never `claims_agent`. Only with `DEV_LOGIN=true` (404 otherwise). Every login audited; an unknown name is not stored
+  - `GET /claims`: claims-api's queue with the **caller's own token** (claims-api sees and audits the person)
+  - `GET /claims/{id}`: proxies claims-api; for adjuster roles adds `member_contact` from customer-api's audited `/pii` route (`X-Purpose-Of-Use: payment`; never the SSN). Other roles see tokens only; tokens in the notes stay tokens for everyone (no route decrypts them)
+  - `POST /agent/run/{claim_id}`: **202 + `thread_id` straight away; the review runs in the background** (a review takes 1.5–3.5 minutes on Groq, longer than a browser waits). At most 2 at once (`MAX_CONCURRENT_REVIEWS`), 10 in flight, one per claim (409); checks first that the claim exists and the caller may read it. Plan said "runs until the interrupt, then returns"; polling replaces that (SSE stays optional)
+  - `GET /agent/{thread_id}` (new): `queued`, `running`, `awaiting_decision` (recommendation and what the reviewer is shown), `decided`, or `failed` (a short code: `audit_unavailable`, `llm_not_configured`, `review_failed`). Read from the checkpoint, so it works after a restart
+  - `POST /agent/{thread_id}/resume`: `{action, reason}` (no reviewer field: the token is the reviewer) → `resume_review` with the caller's token. Refusals keep their meaning: 403 (e.g. "a senior adjuster must decide", review still waiting), 409 (already decided, or still running), 404, 422
+  - `GET /audit?claim_id=`: auditor role only; the claim's rows and `verify_chain()`; each read writes an `audit_read` row (fail closed)
+- [x] `guardrails/rbac.py`: one permission → roles table (`claims:read`, `claims:pii`, `agent:run`, `agent:status`, `agent:decide`, `audit:read`), checked on every route; `claims_agent` holds none. The services keep their own checks
+- [x] CORS allowed for `localhost:3000` only (GET/POST, `Authorization` and `Content-Type`, no credentials: the token is a header, never a cookie). Every response `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`
+- [x] Errors: downstream 4xx keep their status and reason; anything else is 502/503 with the service name only. Failed reviews give a code, never the exception text
+- [x] Small changes: `start_review(thread_id=)`; `ServiceClients.as_user()` (any service, caller's token)
+- [x] Tests: `orchestrator/tests/test_api.py` (33: demo logins, no chosen role, `DEV_LOGIN` off, role grid for every route × role + no/bad token, claim view with and without PII, the whole flow, high-dollar refusal then senior, invalid decisions, one review per claim, 429, unaudited review fails safely, CORS, no internals in errors); `shared/guardrails/tests/test_rbac.py` (8)
+- **Done when:** the full flow works from Swagger: login → run → resume → audit. ✅ `test_login_run_resume_audit`, and over real HTTP (the real app on uvicorn with a scripted LLM, claims-api on a copy of the DB, customer-api, a throwaway audit key): `/docs` with the bearer Authorize button; alice's claim view has `member_contact` and no SSN, ada's has none; run 1012 → 202 → `awaiting_decision` → alice DENY → 200; run 1029 → alice APPROVE → 403 "a senior adjuster must decide", still waiting → sam → 200; alice on `/audit` → 403; ada sees 8 rows for 1029 (reads, analysis, refused change, refused decision, change, decision, audit read), chain OK; CORS answers `localhost:3000` only. Live with Groq: still to do (daily quota)
 
-**Day 2 checkpoint:** the whole end-to-end flow works in Swagger, with no UI yet.
+**Day 2 checkpoint:** the whole end-to-end flow works in Swagger, with no UI yet. ✅ with a scripted LLM (above); a live Groq run of the same flow is still to do.
 
 ---
 
@@ -458,7 +463,7 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 | Guarded document ingestion | `policy_rag.prepare`: integrity, injection quarantine, PII tokenized before chunking, final re-scan | HIPAA §164.312(c) integrity, OWASP LLM01/LLM02/LLM03 (supply chain) |
 | Access control on retrieved knowledge | Auth metadata per chunk; Chroma pre-filter + `RetrievalGuard` post-check; agent limited to `internal` clearance; searches audited | HIPAA §164.312(a), minimum necessary, NIST AC-3/AC-6 |
 | Retrieval integrity | `content_sha256` checked on every result | NIST SI-7 |
-| Role-based access | JWT roles (`guardrails.auth`) checked per route on every service | HIPAA §164.312(a), §164.312(d), NIST AC-3, IA-2 |
+| Role-based access | JWT roles (`guardrails.auth`) checked per route on every service; one permission table (`guardrails.rbac`) on every orchestrator route; the caller's own token forwarded so each service checks and audits the real person; dev login only as fixed demo users (`DEV_LOGIN`) | HIPAA §164.312(a), §164.312(d), NIST AC-3, AC-6, IA-2 |
 | No plain PII at rest in the mock APIs | `customer.db` stores vault tokens only; values encrypted in the vault | HIPAA §164.312(a)(2)(iv), NIST SC-28 |
 | Purpose of use + fail-closed audit on PII reads | customer-api `/pii` | HIPAA §164.502(b), §164.312(b), NIST AU-2 |
 | Audit trail (hash chain) | `shared/guardrails/audit.py`: one append-only SQLite table for all services and the orchestrator; HMAC-SHA256 chain with a key kept outside the database; UPDATE/DELETE refused by triggers; `verify_chain()`; fail closed; analysis and every decision attempt recorded with tools, PHI field names, model, prompt version and LangSmith run; never PII values | HIPAA §164.312(b) audit controls, §164.312(c)(1) integrity, NIST AU-2/AU-3/AU-9/AU-10 |

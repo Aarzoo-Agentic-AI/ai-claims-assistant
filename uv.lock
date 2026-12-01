@@ -2417,6 +2417,7 @@ name = "orchestrator"
 version = "0.1.0"
 source = { editable = "orchestrator" }
 dependencies = [
+    { name = "fastapi" },
     { name = "guardrails" },
     { name = "httpx" },
     { name = "langchain" },
@@ -2428,10 +2429,12 @@ dependencies = [
     { name = "langsmith" },
     { name = "python-dotenv" },
     { name = "sanitization" },
+    { name = "uvicorn" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "fastapi", specifier = ">=0.115" },
     { name = "guardrails", editable = "shared/guardrails" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "langchain", specifier = ">=1.5.2" },
@@ -2443,6 +2446,7 @@ requires-dist = [
     { name = "langsmith", specifier = ">=0.16.2" },
     { name = "python-dotenv", specifier = ">=1.2.4" },
     { name = "sanitization", editable = "shared/sanitization" },
+    { name = "uvicorn", specifier = ">=0.32" },
 ]
 
 [[package]]

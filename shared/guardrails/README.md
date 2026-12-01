@@ -7,7 +7,7 @@ Shared controls used across the pipeline. PII/PHI detection lives in [../sanitiz
 | `injection.py` | ✅ POC | Prompt-injection detection and untrusted-data wrapping |
 | `auth.py` | ✅ POC | Dev JWTs: mint (`scripts/dev_token.py`) and verify; `Principal` with roles |
 | `audit.py` | ✅ 2.7 | Append-only, hash-chained audit log in SQLite, shared by every service and the orchestrator; `verify_chain()`. Raises `AuditError` on failure so callers fail closed |
-| RBAC | Step 2.8 | Central role/tool matrix (services check roles per route today) |
+| `rbac.py` | ✅ 2.8 | One permission → roles table (`claims:read`, `claims:pii`, `agent:run`, `agent:status`, `agent:decide`, `audit:read`), checked on every orchestrator route; `claims_agent` holds none. The services keep their own checks |
 
 ## Audit log
 
