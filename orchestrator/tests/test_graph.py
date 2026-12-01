@@ -119,9 +119,11 @@ def test_first_llm_call_gets_prompt_and_claim_id_only(services):
 
 def test_state_is_plain_json(services):
     ctx = ClaimContext(claim_id="CLM-2026-1012", reviewer="alice", clients=clients(services))
-    state = build_graph(scripted(*full_1012(services))).invoke({"claim_id": "CLM-2026-1012", "messages": []}, run_config(ctx))
-    saved = {k: v for k, v in state.items() if k != "messages"}
-    assert json.loads(json.dumps(saved)) == saved  # ready for the Step 2.6 checkpointer
+    state = build_graph(scripted(*full_1012(services))).invoke(
+        {"claim_id": "CLM-2026-1012", "messages": []}, run_config(ctx, configurable={"thread_id": "t-json"}))
+    saved = {k: v for k, v in state.items() if k not in ("messages", "__interrupt__")}
+    assert json.loads(json.dumps(saved)) == saved  # what the human step works from, after a restart too
+    assert "__interrupt__" in state  # paused for the human
     assert state["evidence"][0]["results"][0]["chunk_id"]
 
 

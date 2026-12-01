@@ -1,7 +1,7 @@
 """Guard nodes (Step 2.5): code checks around the LLM, never left to the prompt.
 
     tools → phi_guard_in → agent …
-    generateRecommendation → validate_output → policy_rules → finalize
+    generateRecommendation → validate_output → policy_rules → report
 
 - phi_guard_in: every tool result is scanned again for PII before the LLM can
   see it. Claims-api already tokenizes the notes with the members' known

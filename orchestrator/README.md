@@ -10,9 +10,9 @@ LangGraph agent, tools, human-in-the-loop flow and the gateway API for the workb
 | `orchestrator/agent/tools.py` | ✅ 2.2 | the five agent tools, pinned to the claim under review |
 | `orchestrator/agent/schemas.py` | ✅ 2.3 | `RecommendationDraft` (from the LLM) and `Recommendation` (stored) |
 | `orchestrator/agent/prompts.py` | ✅ 2.3 | versioned system prompt (`v1`) |
-| `orchestrator/agent/graph.py` | ✅ 2.4 | the review loop and `run_review()` |
+| `orchestrator/agent/graph.py` | ✅ 2.4–2.6 | the review loop; `start_review()`, `resume_review()`, `run_review()` |
 | `orchestrator/agent/guards.py` | ✅ 2.5 | `phi_guard_in`, `validate_output`, `policy_rules` |
-| `orchestrator/agent/` (rest) | 2.6 | human in the loop |
+| `orchestrator/agent/hitl.py` | ✅ 2.6 | `human_review` (interrupt), `apply_decision` (reviewer's JWT), SQLite checkpointer |
 | `orchestrator/main.py` | 2.8 | gateway API |
 
 ## LLM (`get_llm`)
@@ -141,9 +141,11 @@ human_message("CLM-2026-1012")   # "Review claim CLM-2026-1012."
 
 ```
 START → agent → tools → phi_guard_in → agent …                 (data tools)
-                             └→ validate_output → policy_rules → finalize → END
+                             └→ validate_output → policy_rules → report
                                      └→ agent                   (citation problems, ≤ 2 retries)
         agent → nudge → agent                                   (text reply, once)
+report → human_review ⏸ → apply_decision → END                  (Step 2.6, below)
+              ▲ refused ───────┘
 ```
 
 ```python
@@ -171,9 +173,9 @@ r.status, r.recommendation["recommendation"], r.tool_log, r.usage
   | `high_dollar` | billed > $10,000 | `HIGH_DOLLAR_SENIOR_REVIEW` (decision unchanged) |
   | `phi_in_notes` | PII was tokenized in the notes | `PHI_IN_NOTES` (decision unchanged) |
   | `claim_facts_unavailable` | the claim's flags can't be read | `ESCALATE` |
-- **finalize:** puts the recommendation, the search evidence, the tool log (names and outcomes, no content) and out-of-scope events in the graph state as plain JSON.
+- **report:** puts the recommendation, the search evidence, the tool log (names and outcomes, no content) and out-of-scope events in the graph state as plain JSON.
 - **Unfinished runs** (`tool_budget_exceeded`, `no_recommendation`, `pii_blocked`, `llm_error`, `step_limit`, `invalid_citation`, `phi_in_output`) end in a code-made `ESCALATE` with `origin: "system"`, the reason, and the flags code knows (injection, PHI in notes, high dollar). `llm_error` carries the exception class and HTTP status only. Every claim reaches the reviewer's queue.
-- **Tracing:** each `run_review` is one LangSmith trace, `review CLM-…`, through the redacting client.
+- **Tracing:** each review is one LangSmith trace, `review CLM-…`, and each decision one `decision CLM-…`, through the redacting client.
 
 ```powershell
 # with the three services running
@@ -182,6 +184,37 @@ uv run python scripts/run_agent.py CLM-2026-1028 CLM-2026-1031 --json   # inject
 ```
 
 On Groq's free tier a review takes 1.5 to 3.5 minutes (17k to 30k tokens), most likely waiting on the tokens-per-minute limit (8,000). A single request over 8,000 tokens, counting `max_tokens`, is refused (413) and ends in a system `ESCALATE`.
+
+## Human in the loop (`agent/hitl.py`)
+
+The run pauses after `report`; only a human reviewer's decision changes the claim.
+
+```python
+from orchestrator.agent.graph import start_review, resume_review
+from orchestrator.agent.hitl import open_checkpointer
+
+saver = open_checkpointer()                        # $CHECKPOINT_DB, default data/local/checkpoints.db
+r = start_review("CLM-2026-1012", "alice", checkpointer=saver)
+r.thread_id, r.awaiting_decision, r.recommendation  # paused; the claim is unchanged
+d = resume_review(r.thread_id, {"action": "DENY", "reason": "No PA on file."}, reviewer_jwt, checkpointer=saver)
+d.decided, d.decision, d.refusal, d.awaiting_decision
+```
+
+- **human_review:** `interrupt()` with the recommendation, the allowed actions, `high_dollar`, who may decide and the last refusal (no messages). The resume payload is `{"action": "APPROVE"|"DENY"|"PEND", "reason": 3–1000 chars, "reviewer": optional}`, nothing else. `ESCALATE` is not a human action.
+- **apply_decision:** `PATCH /claims/{id}/status` (`APPROVED`/`DENIED`/`PENDED`) with the reviewer's own token and the `recommendation_id`. claims-api decides whether this reviewer may: `claims_agent` and other roles 403, high-dollar needs `senior_adjuster` (403), invalid transition 409. It audits every attempt.
+- **Refusals pause again.** Bad payload (field names only), no token, reviewer ≠ token subject, any claims-api refusal (its reason, e.g. "a senior adjuster must decide"), or the service down: stored as `refusal`, appended to `decision_attempts`, shown at the next pause. The claim is untouched.
+- **The decision** (`state["decision"]`): claim, action, from/to status, `decided_by` and roles (from the token), reason, `recommendation_id`, the agent's recommendation and `agrees_with_agent` (true, false, or null when the agent escalated), `decided_at`, `outcome` (`changed`, or `already_recorded` when a repeat finds this reviewer's change already in the claim's history).
+- **`resume_review` refuses without resuming:** an unknown `thread_id`, a review that isn't paused (already decided), an invalid or expired token. It never calls the LLM.
+- **Secrets and PII on disk:** the token is passed inside a `ReviewerSession` object, because LangGraph copies string config values into checkpoint metadata. The reason is redacted (`[PHONE]`, `[SSN]`) before LangGraph checkpoints the resume value. The checkpoint holds the conversation as the LLM saw it (vault tokens, never raw identifiers; claim codes are PHI). Always resume through `resume_review`.
+- `run_review` is `start_review` with an in-memory checkpointer: the analysis only, nobody can resume it later.
+
+```powershell
+# claims-api running; the run itself also needs customer-api, policy-rag and the LLM
+uv run python scripts/run_agent.py CLM-2026-1012 --pause      # prints the thread_id
+uv run python scripts/decide.py <thread_id>                   # what is waiting
+uv run python scripts/decide.py <thread_id> DENY "No PA on file." --as bob --role adjuster
+uv run python scripts/decide.py <thread_id> APPROVE "Reviewed." --as sam --role senior_adjuster   # high-dollar
+```
 
 ## Smoke test
 
@@ -208,6 +241,7 @@ tracing:  LangSmith project ai-claims-assistant (PII redacted)
 - nothing is traced outside `traced()` even when the env turns tracing on
 - live with `GROQ_API_KEY`: Groq accepts the `generateRecommendation` schema
 - the review loop with a scripted chat model against the services in-process: happy path, nudge, budgets, system escalation, PII and error handling, provider-rejected tool calls; a live run with `RUN_LIVE_AGENT=1`
+- human in the loop (`test_hitl.py`): the pause changes nothing; resume changes the claim as the token's subject; overrides; agent token, adjuster on a high-dollar claim, invalid payloads, reviewer mismatch and forged tokens refused with the run still paused; no second decision; lost-answer repeat; restart from the SQLite file; no token or raw PII in the checkpoint file
 - the guard nodes: quote matching, citation checks, PII in drafts, every escalation rule (never less cautious), redaction of tool results; and the Step 2.5 Done-when through the graph: 1028 injection escalated and flagged, 1031's raw identifiers in no LLM request and no LangSmith upload, a fake citation escalated
 
 ## Production
@@ -218,6 +252,7 @@ tracing:  LangSmith project ai-claims-assistant (PII redacted)
 | **PII at the boundary** | Pattern guard, block on match | Layered detection (see `shared/sanitization`) plus an egress proxy/DLP that inspects every LLM request; alerts on blocks |
 | **Tracing** | LangSmith cloud, redacted | Self-hosted LangSmith or OpenTelemetry to your own stack; redaction as here; retention limits; access logging |
 | **Resilience** | Timeout + 2 retries | Circuit breaker, fallback provider, per-tenant rate limits and cost budgets |
+| **Checkpoints** | Local SQLite file, git-ignored | Encrypted Postgres checkpointer with access control, retention purge after the decision is audited, backups |
 | **Model changes** | `.env` | Pinned model versions, evaluation gate (Step 3.6) before switching, model card per version |
 
 Compliance mapping:

@@ -1,13 +1,19 @@
-"""The claim review loop (Steps 2.4, 2.5).
+"""The claim review loop (Steps 2.4-2.6).
 
     START → agent → tools → phi_guard_in → agent …           (data tools)
-                                  └→ validate_output → policy_rules → finalize → END
+                                  └→ validate_output → policy_rules → report
                                           └→ agent (citation problems, ≤ 2 retries)
             agent → nudge → agent                            (text reply, once)
+    report → human_review ⏸ → apply_decision → END           (Step 2.6, hitl.py)
+                  ▲ refused ───────┘
 
-    from orchestrator.agent.graph import run_review
-    result = run_review("CLM-2026-1012", reviewer="alice")
-    result.status, result.recommendation
+    from orchestrator.agent.graph import start_review, resume_review
+    from orchestrator.agent.hitl import open_checkpointer
+    saver = open_checkpointer()                       # data/local/checkpoints.db
+    r = start_review("CLM-2026-1012", "alice", checkpointer=saver)   # pauses for a human
+    r.thread_id, r.recommendation
+    d = resume_review(r.thread_id, {"action": "DENY", "reason": "no PA on file"},
+                      reviewer_token, checkpointer=saver)           # the only path that changes a claim
 
 - agent: the LLM (PiiGuard on every call) with the five tools bound.
 - tools: LangGraph's ToolNode. The run context (claim, reviewer, clients)
@@ -18,33 +24,44 @@
 - Guard nodes (guards.py): phi_guard_in re-scans tool results for PII before
   the LLM sees them; validate_output checks every citation and quote against
   this run's searches; policy_rules applies the escalation rules in code.
-- finalize: copies the result into the graph state as plain JSON, so Step
-  2.6 can work from state (checkpointed) rather than from the run context.
+- report: copies the result into the graph state as plain JSON. Everything
+  after the pause works from that checkpointed state, never from the run
+  context (which is not saved and is gone after a restart).
+- human_review / apply_decision (hitl.py): the run pauses until a reviewer
+  resumes it; only then is the claim changed, with the reviewer's own token.
 - If the agent doesn't finish (budget, no recommendation, PII blocked, LLM
   error, unverifiable citations, PII in its output), code writes an ESCALATE
   recommendation (origin "system") naming the reason. Every claim reaches the
   reviewer's queue; none is guessed.
-- Nothing here changes a claim. Every recommendation is PENDING_REVIEW.
+- The agent never changes a claim. Every recommendation is PENDING_REVIEW;
+  the status changes only in apply_decision, with the human's token.
 """
 
 from __future__ import annotations
 
 import json
+import operator
 import re
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Annotated, Any, Literal, TypedDict
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
+from langgraph.types import Command
 
 from ..llm import LLMSettings, PiiBlockedError, get_llm
 from ..tracing import traced
-from . import guards
+from guardrails import AuthError
+
+from . import guards, hitl
 from .clients import ServiceClients, ToolError
 from .guards import FINAL_TOOL
 from .prompts import human_message
@@ -140,18 +157,25 @@ class ReviewState(TypedDict, total=False):
     status: RunStatus
     stop_reason: str | None
     claim_facts: dict[str, Any] | None  # injection / PII-in-notes / high-dollar, from claims-api by code
-    # Written by finalize, plain JSON:
+    # Written by report, plain JSON:
     recommendation: dict[str, Any] | None
     evidence: list[dict[str, Any]]
     events: list[dict[str, str]]
     tool_log: list[dict[str, str]]
+    # Step 2.6, the human decision (hitl.py):
+    pending_decision: dict[str, Any] | None  # a valid resume payload, until apply_decision has run
+    refusal: dict[str, Any] | None  # why the last decision was not applied (shown at the next pause)
+    decision_attempts: Annotated[list[dict[str, Any]], operator.add]
+    decision: dict[str, Any] | None  # the status change claims-api recorded
 
 
 # ------------------------------------------------------------------ graph
 
 
-def build_graph(llm: BaseChatModel):
-    model = llm.bind_tools(TOOLS)
+def build_graph(llm: BaseChatModel | None, checkpointer: BaseCheckpointSaver | None = None):
+    """The review graph. `llm` None: a graph for resuming a paused review only (the agent node
+    never runs after the pause). `checkpointer` None: in memory (tests, one-shot runs)."""
+    model = llm.bind_tools(TOOLS) if llm is not None else None
 
     def agent(state: ReviewState, config) -> dict:
         ctx = _ctx(config)
@@ -159,6 +183,8 @@ def build_graph(llm: BaseChatModel):
         new: list[AnyMessage] = []
         if not messages:
             new = [SystemMessage(ctx.prompt.system), HumanMessage(human_message(ctx.claim_id))]
+        if model is None:
+            return {"messages": new, "status": "llm_error", "stop_reason": "no LLM configured"}
         try:
             ai = _invoke_waiting_out_rate_limits(model, messages + new, config, ctx)
         except PiiBlockedError as exc:
@@ -200,13 +226,13 @@ def build_graph(llm: BaseChatModel):
 
     def after_agent(state: ReviewState) -> str:
         if state.get("status"):
-            return "finalize"
+            return "report"
         last = state["messages"][-1]
         if isinstance(last, AIMessage) and last.tool_calls:
             return "tools"
         if isinstance(last, HumanMessage):  # a rejected tool call was explained: let the model retry
             return "agent"
-        return "finalize" if state.get("nudged") else "nudge"
+        return "report" if state.get("nudged") else "nudge"
 
     def nudge(state: ReviewState) -> dict:
         return {"messages": [HumanMessage(NUDGE)], "nudged": True}
@@ -249,7 +275,7 @@ def build_graph(llm: BaseChatModel):
 
     def after_validate(state: ReviewState, config) -> str:
         if state.get("status"):
-            return "finalize"
+            return "report"
         return "policy_rules" if _ctx(config).draft is not None else "agent"
 
     def policy_rules(state: ReviewState, config) -> dict:
@@ -268,8 +294,8 @@ def build_graph(llm: BaseChatModel):
         ctx.draft = None
         return {"claim_facts": dict(ctx.claim_facts) if ctx.claim_facts is not None else None}
 
-    def finalize(state: ReviewState, config) -> dict:
-        return _finalize(state, _ctx(config))
+    def report(state: ReviewState, config) -> dict:
+        return _report(state, _ctx(config))
 
     g = StateGraph(ReviewState)
     g.add_node("agent", agent)
@@ -278,16 +304,20 @@ def build_graph(llm: BaseChatModel):
     g.add_node("validate_output", validate_output)
     g.add_node("policy_rules", policy_rules)
     g.add_node("nudge", nudge)
-    g.add_node("finalize", finalize)
+    g.add_node("report", report)
+    g.add_node("human_review", hitl.human_review)
+    g.add_node("apply_decision", hitl.apply_decision)
     g.add_edge(START, "agent")
-    g.add_conditional_edges("agent", after_agent, ["tools", "nudge", "finalize", "agent"])
+    g.add_conditional_edges("agent", after_agent, ["tools", "nudge", "report", "agent"])
     g.add_edge("nudge", "agent")
     g.add_edge("tools", "phi_guard_in")
     g.add_conditional_edges("phi_guard_in", after_phi_guard, ["validate_output", "agent"])
-    g.add_conditional_edges("validate_output", after_validate, ["policy_rules", "agent", "finalize"])
-    g.add_edge("policy_rules", "finalize")
-    g.add_edge("finalize", END)
-    return g.compile()
+    g.add_conditional_edges("validate_output", after_validate, ["policy_rules", "agent", "report"])
+    g.add_edge("policy_rules", "report")
+    g.add_edge("report", "human_review")
+    g.add_conditional_edges("human_review", hitl.after_human_review, ["apply_decision", "human_review"])
+    g.add_conditional_edges("apply_decision", hitl.after_apply_decision, {"done": END, "human_review": "human_review"})
+    return g.compile(checkpointer=checkpointer if checkpointer is not None else InMemorySaver())
 
 
 def _tool_log(messages: list[AnyMessage]) -> list[dict[str, str]]:
@@ -304,7 +334,7 @@ def _tool_log(messages: list[AnyMessage]) -> list[dict[str, str]]:
     return log
 
 
-def _finalize(state: ReviewState, ctx: ClaimContext) -> dict:
+def _report(state: ReviewState, ctx: ClaimContext) -> dict:
     status = state.get("status")
     if ctx.recommendation is not None:
         status = "completed"
@@ -349,6 +379,8 @@ class ReviewResult:
     claim_facts: dict[str, Any] | None = None
     usage: dict[str, int] = field(default_factory=dict)
     duration_s: float = 0.0
+    thread_id: str | None = None  # resume the paused run with this (Step 2.6)
+    awaiting_decision: bool = False  # paused at human_review; the claim is unchanged
 
 
 def _usage(messages: list[AnyMessage]) -> dict[str, int]:
@@ -362,6 +394,65 @@ def _usage(messages: list[AnyMessage]) -> dict[str, int]:
     return total
 
 
+def start_review(
+    claim_id: str,
+    reviewer: str,
+    *,
+    checkpointer: BaseCheckpointSaver,
+    llm: BaseChatModel | None = None,
+    clients: ServiceClients | None = None,
+    llm_provider: str | None = None,
+    model: str | None = None,
+) -> ReviewResult:
+    """Review one claim and pause for a human (human_review). Never changes the claim.
+
+    The paused run is saved in `checkpointer` under the returned thread_id (a random
+    UUID, so one claim can be reviewed more than once); resume it with resume_review.
+    """
+    if llm is None:
+        s = LLMSettings.from_env()
+        llm, llm_provider, model = get_llm(s), s.provider, s.resolved_model()
+    own_clients = clients is None
+    clients = clients or ServiceClients()
+    ctx = ClaimContext(claim_id=claim_id, reviewer=reviewer, clients=clients, llm_provider=llm_provider, model=model)
+    graph = build_graph(llm, checkpointer)
+    thread_id = str(uuid.uuid4())
+    config = run_config(ctx, recursion_limit=RECURSION_LIMIT, run_name="claim-review",
+                        tags=["claim-review", f"prompt:{ctx.prompt.version}"], configurable={"thread_id": thread_id})
+    start = time.perf_counter()
+    try:
+        with traced(run_name=f"review {claim_id}", claim_id=claim_id, prompt_version=ctx.prompt.version,
+                    llm_provider=llm_provider, model=model):
+            try:
+                graph.invoke({"claim_id": claim_id, "messages": []}, config)
+            except GraphRecursionError:
+                # Write the system ESCALATE as if report had run, then go on to the pause.
+                values = dict(graph.get_state(config).values)
+                values.update(status="step_limit", stop_reason=f"recursion limit {RECURSION_LIMIT}")
+                update = {"status": "step_limit", "stop_reason": values["stop_reason"], **_report(values, ctx)}
+                graph.update_state(config, update, as_node="report")
+                graph.invoke(None, config)
+    finally:
+        if own_clients:
+            clients.close()
+    snap = graph.get_state(config)
+    state = snap.values
+    return ReviewResult(
+        claim_id=claim_id,
+        status=state["status"],
+        stop_reason=state.get("stop_reason"),
+        recommendation=state["recommendation"],
+        tool_log=state.get("tool_log", []),
+        search_ids=[s["search_id"] for s in state.get("evidence", [])],
+        events=state.get("events", []),
+        claim_facts=state.get("claim_facts"),
+        usage=_usage(state.get("messages") or []),
+        duration_s=round(time.perf_counter() - start, 2),
+        thread_id=thread_id,
+        awaiting_decision="human_review" in snap.next,
+    )
+
+
 def run_review(
     claim_id: str,
     reviewer: str,
@@ -371,37 +462,67 @@ def run_review(
     llm_provider: str | None = None,
     model: str | None = None,
 ) -> ReviewResult:
-    """Review one claim. Returns a PENDING_REVIEW recommendation; never changes the claim."""
-    if llm is None:
-        s = LLMSettings.from_env()
-        llm, llm_provider, model = get_llm(s), s.provider, s.resolved_model()
+    """start_review with an in-memory checkpointer: the analysis only, nobody can resume it later."""
+    return start_review(claim_id, reviewer, checkpointer=InMemorySaver(), llm=llm, clients=clients,
+                        llm_provider=llm_provider, model=model)
+
+
+@dataclass
+class DecisionResult:
+    thread_id: str
+    claim_id: str | None
+    decided: bool  # claims-api recorded the status change
+    decision: dict[str, Any] | None = None  # what was recorded (hitl.apply_decision)
+    refusal: dict[str, Any] | None = None  # why not; the claim is unchanged
+    awaiting_decision: bool = False  # still paused, someone can decide
+
+
+def resume_review(
+    thread_id: str,
+    decision: dict[str, Any],
+    reviewer_token: str,
+    *,
+    checkpointer: BaseCheckpointSaver,
+    clients: ServiceClients | None = None,
+) -> DecisionResult:
+    """Apply a human reviewer's decision to a paused review. The only path that changes a claim.
+
+    `decision`: {"action": "APPROVE"|"DENY"|"PEND", "reason": "...", "reviewer": optional}.
+    The reviewer is the token's subject; claims-api checks the role, the high-dollar rule and
+    the transition. Nothing is resumed for an invalid token, an unknown thread or a run that
+    is not paused, and no LLM is called.
+    """
+    def refused(outcome: str, detail: str, claim_id: str | None = None, waiting: bool = False) -> DecisionResult:
+        return DecisionResult(thread_id, claim_id, False, refusal={"outcome": outcome, "detail": detail},
+                              awaiting_decision=waiting)
+
     own_clients = clients is None
     clients = clients or ServiceClients()
-    ctx = ClaimContext(claim_id=claim_id, reviewer=reviewer, clients=clients, llm_provider=llm_provider, model=model)
-    graph = build_graph(llm)
-    config = run_config(ctx, recursion_limit=RECURSION_LIMIT, run_name="claim-review",
-                        tags=["claim-review", f"prompt:{ctx.prompt.version}"])
-    start = time.perf_counter()
     try:
-        with traced(run_name=f"review {claim_id}", claim_id=claim_id, prompt_version=ctx.prompt.version,
-                    llm_provider=llm_provider, model=model):
-            try:
-                state = graph.invoke({"claim_id": claim_id, "messages": []}, config)
-            except GraphRecursionError:
-                state = {"status": "step_limit", "stop_reason": f"recursion limit {RECURSION_LIMIT}"}
-                state |= _finalize(state, ctx)
+        graph = build_graph(None, checkpointer)
+        snap = graph.get_state({"configurable": {"thread_id": thread_id}})
+        if not snap.values:
+            return refused("unknown_thread", "no review with this thread_id")
+        claim_id = snap.values.get("claim_id")
+        if "human_review" not in snap.next:
+            return refused("not_awaiting_decision", "this review is not waiting for a decision", claim_id)
+        try:
+            session = hitl.reviewer_session(reviewer_token, clients)
+        except AuthError:
+            return refused("unauthorized", "the login token is invalid or expired", claim_id, waiting=True)
+        payload, redacted = hitl.redact_reason(decision)  # before LangGraph writes it to the checkpoint
+        config = {"configurable": {"thread_id": thread_id, hitl.SESSION_KEY: session},
+                  "recursion_limit": 10, "run_name": "claim-decision", "tags": ["claim-decision"]}
+        with traced(run_name=f"decision {claim_id}", claim_id=claim_id):
+            graph.invoke(Command(resume=payload), config)
+        after = graph.get_state(config)
     finally:
         if own_clients:
             clients.close()
-    return ReviewResult(
-        claim_id=claim_id,
-        status=state["status"],
-        stop_reason=state.get("stop_reason"),
-        recommendation=state["recommendation"],
-        tool_log=state["tool_log"] if "tool_log" in state else [],
-        search_ids=[s["search_id"] for s in state.get("evidence", [])],
-        events=state.get("events", []),
-        claim_facts=state.get("claim_facts"),
-        usage=_usage(state.get("messages") or []),
-        duration_s=round(time.perf_counter() - start, 2),
-    )
+    values = after.values
+    rec = values.get("decision")
+    if rec is not None and redacted:
+        rec = {**rec, "reason_pii_redacted": redacted}
+    return DecisionResult(thread_id, claim_id, rec is not None, decision=rec,
+                          refusal=None if rec is not None else values.get("refusal"),
+                          awaiting_decision="human_review" in after.next)

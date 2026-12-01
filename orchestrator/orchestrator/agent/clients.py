@@ -147,6 +147,23 @@ class ServiceClients:
     def post(self, service: str, path: str, *, on_behalf_of: str, json: Any) -> Any:
         return self.request(service, "POST", path, on_behalf_of=on_behalf_of, json=json)
 
+    def as_reviewer(self, method: str, path: str, *, token: str, json: Any = None) -> tuple[int, Any]:
+        """A call made with a human reviewer's own token (Step 2.6), never the agent's.
+
+        Returns (HTTP status, JSON body or None) instead of raising, so the reviewer can be
+        told why claims-api refused. No retry: a status change is not read-only (a repeat
+        after a lost answer is handled by the caller, see hitl.apply_decision).
+        Status 0 means the service could not be reached.
+        """
+        try:
+            r = self._http["claims"].request(method, path, json=json, headers={"Authorization": f"Bearer {token}"})
+        except httpx.HTTPError:
+            return 0, None
+        try:
+            return r.status_code, r.json()
+        except ValueError:
+            return r.status_code, None
+
     def close(self) -> None:
         for s in self._own:
             self._http[s].close()

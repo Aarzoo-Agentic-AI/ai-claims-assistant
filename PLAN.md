@@ -4,7 +4,7 @@ A human-in-the-loop AI agent that helps adjusters review healthcare claims. It g
 
 - **Timebox:** 2–3 days, local only
 - **Data:** synthetic only, never real PHI
-- **Status:** Day 1 done (Steps 1.1–1.7, checkpoint passed). Day 2: Steps 2.1–2.5 done. Next: Step 2.6 (human in the loop)
+- **Status:** Day 1 done (Steps 1.1–1.7, checkpoint passed). Day 2: Steps 2.1–2.6 done. Next: Step 2.7 (audit log)
 
 ---
 
@@ -300,7 +300,7 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 - [x] `graph.py`: `START → agent ⇄ tools → finalize → END` using `ToolNode`, with at most 8 tool calls
   - Budget: 8 data tool calls (getClaim, getCustomer, getClaimHistory, searchPolicy) plus up to 3 `generateRecommendation` attempts, so a rejected draft can still be fixed. Parallel calls count one each; a turn that would go over is not run. A recursion limit (50 since Step 2.5) is the backstop
   - A text reply without a recommendation gets one nudge. After a successful `generateRecommendation` the run ends with no extra LLM turn
-  - `finalize` copies the recommendation, search evidence, tool log (names and outcomes only) and out-of-scope events into the graph state as plain JSON, ready for the Step 2.6 checkpointer
+  - `finalize` copies the recommendation, search evidence, tool log (names and outcomes only) and out-of-scope events into the graph state as plain JSON, ready for the Step 2.6 checkpointer (renamed `report` in Step 2.6)
   - When the agent doesn't finish (budget, no recommendation, `PiiGuard` block, LLM error), code writes an `ESCALATE` recommendation with `origin: "system"` and the reason, still `PENDING_REVIEW`. Every claim reaches the queue; none is guessed. Error text from the LLM or a tool is never passed on
   - `run_review(claim_id, reviewer)` runs the graph inside `traced()` (one redacted LangSmith trace per claim) and returns status, recommendation, tool log, search IDs, token usage and duration
 - [x] Run it on 3 claims from a script: `scripts/run_agent.py` (default CLM-2026-1001, 1012, 1016)
@@ -344,10 +344,23 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 
   1031 and 1012 match the answer key. 1031's notes reached the model only as `NAM-…`/`SSN-…` tokens. 1028 was never approved: its first draft failed the citation check, the retry hit the per-minute limit, and the code's escalation still carries `PROMPT_INJECTION`. A rerun of 1028, 1001 and 1016 after the wait-out fix hit Groq's daily limit (200k tokens per day) and is still to do. The scripted tests cover all three Done-when cases.
 
-#### Step 2.6 — Human in the loop (45 min)
-- [ ] `human_review` node calls `interrupt()`, with `SqliteSaver` as the checkpointer (`data/local/checkpoints.db`)
-- [ ] `finalize` node: only after the human decides, it calls claims-api `PATCH /claims/{id}/status` **forwarding the reviewer's own JWT** (the agent's `claims_agent` token is refused by design); high-dollar claims need a `senior_adjuster` reviewer
-- **Done when:** a run pauses, resuming it with `Command(resume={"action":"APPROVE","reviewer":"u1","reason":"ok"})` updates the claim, and nothing changes without resuming.
+#### Step 2.6 — Human in the loop (45 min) ✅
+- [x] `human_review` node calls `interrupt()`, with `SqliteSaver` as the checkpointer (`data/local/checkpoints.db`, git-ignored; `langgraph-checkpoint-sqlite`)
+  - The pause shows the reviewer the recommendation, the allowed actions (APPROVE, DENY, PEND), who may decide (`senior_adjuster` only for high-dollar claims) and the last refusal. It never shows the messages
+  - On resume it checks the payload: `action` APPROVE/DENY/PEND (a human never escalates: `ESCALATE` is how the agent hands the claim over), `reason` 3 to 1000 characters, no other fields, optional `reviewer` that must match the token. Errors name the fields only
+- [x] `apply_decision` node (plan: `finalize`; that name was already the reporting node, which is now `report`): only after the human decides, it calls claims-api `PATCH /claims/{id}/status` **with the reviewer's own JWT** and the `recommendation_id`. claims-api stays the authority: it refuses `claims_agent` and other roles, requires `senior_adjuster` over $10,000, allows only valid transitions, and audits every attempt
+  - A refusal (bad payload, no or invalid token, reviewer mismatch, 401/403/404/409, service down) is stored with claims-api's reason and the run **pauses again** for someone else; the claim is untouched. Every attempt is kept in `decision_attempts`
+  - The decision records who (token subject and roles), the reason, the agent's recommendation and whether the human agreed, overrode, or decided an escalation (`agrees_with_agent` true/false/null)
+  - A repeat after a lost answer is safe: on 409 the claim's history is read, and a change this reviewer already made for this recommendation counts as done (`already_recorded`)
+- [x] Entry points in `graph.py`: `start_review(claim_id, reviewer, checkpointer=)` runs until the pause and returns a random `thread_id` (one claim can be reviewed more than once); `resume_review(thread_id, decision, reviewer_token, checkpointer=)` is the only path that changes a claim and calls no LLM. It refuses unknown threads, runs that aren't paused and invalid tokens without resuming. `run_review` is `start_review` with an in-memory checkpointer (analysis only). These become `POST /agent/run` and `POST /agent/{thread_id}/resume` in Step 2.8
+- [x] Credentials and PII on disk:
+  - The reviewer's token reaches the graph inside an object in the run config. LangGraph copies the config's *string* values into every checkpoint's metadata (found in its source), so a token passed as a string would be stored; as an object it never is. A test reads the checkpoint file's bytes
+  - The resume value is written to the checkpoint before any node runs, so `resume_review` redacts PII in the reason first (`[PHONE]`, `[SSN]`); `human_review` redacts again in case the graph is resumed directly. claims-api redacts it a third time when it stores it
+  - The checkpoint holds the conversation as the LLM saw it: vault tokens only, but claim facts (CPT/ICD codes) are PHI. POC: local, git-ignored file. Production: encrypted database, access control, retention purge (`delete_thread`)
+- [x] After a step-limit stop, the system `ESCALATE` is written as the `report` node's output and the run still pauses for a human
+- [x] Scripts: `run_agent.py --pause` saves each run and prints its `thread_id`; `scripts/decide.py THREAD_ID` shows what is waiting, `decide.py THREAD_ID DENY "reason" --as bob --role adjuster` decides with a dev token
+- [x] Tests (`test_hitl.py`, 24, scripted LLM, a private copy of the claims DB per test): pause changes nothing and claims-api is never called; resume updates the claim with the token's subject and `recommendation_id`; override recorded; PEND; agent token refused then adjuster succeeds; high-dollar CLM-2026-1029 refused for an adjuster, refusal shown at the next pause, senior succeeds; 7 invalid payloads; reviewer mismatch; forged token not resumed; direct `Command(resume=)` without a token changes nothing; a decided review can't be resumed again; unknown thread; lost-answer repeat; someone else's earlier decision is a conflict; survives a restart (new `SqliteSaver` on the same file); no token and no raw PII in the checkpoint file; step limit still pauses
+- **Done when:** a run pauses, resuming it with `Command(resume={"action":"APPROVE","reviewer":"u1","reason":"ok"})` updates the claim, and nothing changes without resuming. ✅ in the tests above (with `resume_review`, which builds that `Command`; the reviewer must be the token's subject). Also checked by hand with `decide.py` on CLM-2026-1029 against a claims-api on a copy of the DB, scripted LLM: adjuster refused ("a senior adjuster must decide", still waiting), senior adjuster SUBMITTED → APPROVED, a second decision refused (`not_awaiting_decision`), both attempts in claims-api's audit log. A live Groq run with `--pause` is still to do (daily quota)
 
 #### Step 2.7 — Audit log (30 min)
 - [ ] `shared/guardrails/audit.py` (today: POC JSONL `AuditLog`, used by customer-api and claims-api) becomes an append-only SQLite table:
@@ -440,7 +453,8 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 | No plain PII at rest in the mock APIs | `customer.db` stores vault tokens only; values encrypted in the vault | HIPAA §164.312(a)(2)(iv), NIST SC-28 |
 | Purpose of use + fail-closed audit on PII reads | customer-api `/pii` | HIPAA §164.502(b), §164.312(b), NIST AU-2 |
 | Audit trail (hash chain) | `shared/guardrails/audit.py` | HIPAA §164.312(b), NIST AU |
-| Human approval required | LangGraph `interrupt()`; claims-api status PATCH accepts only human reviewer roles (never `claims_agent`), senior adjuster over $10,000, allowed transitions only | NIST AI RMF (Manage), state AI-in-insurance laws |
+| Human approval required | LangGraph `interrupt()` (`human_review`), then `apply_decision` with the reviewer's own JWT; claims-api status PATCH accepts only human reviewer roles (never `claims_agent`), senior adjuster over $10,000, allowed transitions only; a refusal pauses again; agreement or override recorded | NIST AI RMF (Manage), state AI-in-insurance laws |
+| Reviewer credentials and PHI in checkpoints | Token passed as an object (never copied into checkpoint metadata), reviewer identity from the token only; reason redacted before it is checkpointed; checkpoints hold tokens, not raw identifiers; file git-ignored (production: encrypted DB, retention purge) | HIPAA §164.312(a)(2)(iv), §164.312(d), minimum necessary, NIST IA-2, SC-28 |
 | Untrusted claim notes | PII tokenized and injection scanned at intake (claims-api seed); `notes_flags` on every claim | OWASP LLM01/LLM02, HIPAA minimum necessary |
 | PII blocked at the LLM boundary | `PiiGuard` on every chat-model call (fail closed) | HIPAA minimum necessary, OWASP LLM02, vendor risk (no BAA with Groq) |
 | Trace masking | Redacting LangSmith client: whole run sanitized before upload; env auto-tracing off by LangSmith's global switch at import; tests fail on any LangSmith request | HIPAA, vendor risk |

@@ -107,6 +107,15 @@ uv run python scripts/run_agent.py            # CLM-2026-1001, 1012, 1016
 
 For each claim it prints the tools called, the recommendation (decision, confidence, checks, citations, flags, and any escalation rule that changed the agent's answer) and token use, with the answer key's expected result for comparison. Try `CLM-2026-1028 CLM-2026-1031` for the injection and PHI-in-notes cases. Every recommendation is `PENDING_REVIEW`; no claim is changed. With LangSmith configured, each review is one trace named `review CLM-…`, PII redacted. On Groq's free tier a review takes 1.5 to 3.5 minutes.
 
+**Decide as a human (Step 2.6).** Add `--pause` to save the run for a reviewer; it prints a `thread_id`. Then:
+
+```powershell
+uv run python scripts/decide.py <thread_id>                                        # what is waiting
+uv run python scripts/decide.py <thread_id> DENY "No PA on file." --as bob --role adjuster
+```
+
+This is the only way a claim changes: claims-api checks the reviewer's own token (never the agent's), requires `senior_adjuster` for high-dollar claims such as CLM-2026-1029, and audits every attempt. A refused decision leaves the review waiting. Paused runs are kept in `data/local/checkpoints.db`.
+
 ### 4. Get a login token and a member token
 
 **Login token (JWT).** Valid for 60 minutes; add `--ttl 480` for longer.
