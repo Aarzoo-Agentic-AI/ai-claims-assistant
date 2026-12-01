@@ -77,6 +77,10 @@ class ClaimContext:
     draft: RecommendationDraft | None = None  # submitted, waiting for validate_output
     recommendation: Recommendation | None = None  # final, after policy_rules
     events: list[dict[str, str]] = field(default_factory=list)
+    # Step 2.7: where the analysis is audited, and how to find its trace.
+    audit: Any = None  # guardrails.AuditLog; None: not audited (unit tests of single tools)
+    reviewer_role: str | None = None
+    langsmith_run_id: str | None = None  # set only when the run is traced
 
     def __post_init__(self) -> None:
         if not CLAIM_ID_RE.match(self.claim_id):

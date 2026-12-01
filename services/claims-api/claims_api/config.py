@@ -13,7 +13,7 @@ HIGH_DOLLAR_THRESHOLD = 10_000
 class Settings:
     claims_db: str = "data/local/claims.db"
     jwt_secret: str | None = None  # None: $JWT_SECRET
-    audit_log: str = "data/local/audit/claims_api.jsonl"
+    audit_log: str = "data/local/audit.db"  # $AUDIT_DB, shared by every service: one hash chain (Step 2.7)
     high_dollar_threshold: float = HIGH_DOLLAR_THRESHOLD
 
     @classmethod
@@ -21,6 +21,6 @@ class Settings:
         return cls(
             claims_db=os.environ.get("CLAIMS_DB", cls.claims_db),
             jwt_secret=os.environ.get("JWT_SECRET") or None,
-            audit_log=os.environ.get("CLAIMS_API_AUDIT_LOG", cls.audit_log),
+            audit_log=os.environ.get("AUDIT_DB", cls.audit_log),
             high_dollar_threshold=float(os.environ.get("HIGH_DOLLAR_THRESHOLD", HIGH_DOLLAR_THRESHOLD)),
         )

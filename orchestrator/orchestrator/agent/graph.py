@@ -24,9 +24,13 @@
 - Guard nodes (guards.py): phi_guard_in re-scans tool results for PII before
   the LLM sees them; validate_output checks every citation and quote against
   this run's searches; policy_rules applies the escalation rules in code.
-- report: copies the result into the graph state as plain JSON. Everything
-  after the pause works from that checkpointed state, never from the run
-  context (which is not saved and is gone after a restart).
+- report: copies the result into the graph state as plain JSON and writes
+  the `agent_analysis` audit row (Step 2.7, auditing.py). If the audit write
+  fails, the run stops before the pause: no review is offered for a decision
+  without its audit row. Everything after the pause works from the
+  checkpointed state, never from the run context (not saved, gone after a
+  restart).
+- resume_review writes a `human_decision` audit row for every attempt.
 - human_review / apply_decision (hitl.py): the run pauses until a reviewer
   resumes it; only then is the claim changed, with the reviewer's own token.
 - If the agent doesn't finish (budget, no recommendation, PII blocked, LLM
@@ -59,9 +63,9 @@ from langgraph.types import Command
 
 from ..llm import LLMSettings, PiiBlockedError, get_llm
 from ..tracing import traced
-from guardrails import AuthError
+from guardrails import AuditLog, AuthError
 
-from . import guards, hitl
+from . import auditing, guards, hitl
 from .clients import ServiceClients, ToolError
 from .guards import FINAL_TOOL
 from .prompts import human_message
@@ -354,7 +358,7 @@ def _report(state: ReviewState, ctx: ClaimContext) -> dict:
             draft, applied, _ = guards.apply_rules(draft, ctx.claim_facts)
         rec = make_recommendation(ctx, draft, origin="system", rules_applied=applied)
         ctx.recommendation = rec
-    return {
+    out = {
         "status": status,
         "claim_facts": dict(ctx.claim_facts) if ctx.claim_facts is not None else None,
         "recommendation": rec.model_dump(mode="json"),
@@ -362,6 +366,10 @@ def _report(state: ReviewState, ctx: ClaimContext) -> dict:
         "events": list(ctx.events),
         "tool_log": _tool_log(state.get("messages") or []),
     }
+    if ctx.audit is not None:  # fail closed: an AuditError stops the run before the pause
+        auditing.record_analysis(ctx.audit, ctx, status=status, stop_reason=state.get("stop_reason"),
+                                 recommendation=out["recommendation"], tool_log=out["tool_log"])
+    return out
 
 
 # ------------------------------------------------------------- entry point
@@ -403,26 +411,33 @@ def start_review(
     clients: ServiceClients | None = None,
     llm_provider: str | None = None,
     model: str | None = None,
+    audit: AuditLog | None = None,
+    reviewer_role: str | None = None,
 ) -> ReviewResult:
     """Review one claim and pause for a human (human_review). Never changes the claim.
 
     The paused run is saved in `checkpointer` under the returned thread_id (a random
     UUID, so one claim can be reviewed more than once); resume it with resume_review.
+    The analysis is audited in `audit` (default: $AUDIT_DB); if that fails, AuditError
+    is raised and the run is not left waiting for a decision.
     """
     if llm is None:
         s = LLMSettings.from_env()
         llm, llm_provider, model = get_llm(s), s.provider, s.resolved_model()
     own_clients = clients is None
     clients = clients or ServiceClients()
-    ctx = ClaimContext(claim_id=claim_id, reviewer=reviewer, clients=clients, llm_provider=llm_provider, model=model)
+    ctx = ClaimContext(claim_id=claim_id, reviewer=reviewer, clients=clients, llm_provider=llm_provider, model=model,
+                       audit=audit if audit is not None else auditing.open_audit(), reviewer_role=reviewer_role)
     graph = build_graph(llm, checkpointer)
     thread_id = str(uuid.uuid4())
-    config = run_config(ctx, recursion_limit=RECURSION_LIMIT, run_name="claim-review",
+    run_id = uuid.uuid4()  # the LangSmith trace's ID, so the audit row points at it
+    config = run_config(ctx, recursion_limit=RECURSION_LIMIT, run_name="claim-review", run_id=run_id,
                         tags=["claim-review", f"prompt:{ctx.prompt.version}"], configurable={"thread_id": thread_id})
     start = time.perf_counter()
     try:
         with traced(run_name=f"review {claim_id}", claim_id=claim_id, prompt_version=ctx.prompt.version,
-                    llm_provider=llm_provider, model=model):
+                    llm_provider=llm_provider, model=model) as tracing:
+            ctx.langsmith_run_id = str(run_id) if tracing.active else None
             try:
                 graph.invoke({"claim_id": claim_id, "messages": []}, config)
             except GraphRecursionError:
@@ -431,7 +446,7 @@ def start_review(
                 values.update(status="step_limit", stop_reason=f"recursion limit {RECURSION_LIMIT}")
                 update = {"status": "step_limit", "stop_reason": values["stop_reason"], **_report(values, ctx)}
                 graph.update_state(config, update, as_node="report")
-                graph.invoke(None, config)
+                graph.invoke(None, {k: v for k, v in config.items() if k != "run_id"})  # a run ID is used once
     finally:
         if own_clients:
             clients.close()
@@ -461,10 +476,11 @@ def run_review(
     clients: ServiceClients | None = None,
     llm_provider: str | None = None,
     model: str | None = None,
+    audit: AuditLog | None = None,
 ) -> ReviewResult:
     """start_review with an in-memory checkpointer: the analysis only, nobody can resume it later."""
     return start_review(claim_id, reviewer, checkpointer=InMemorySaver(), llm=llm, clients=clients,
-                        llm_provider=llm_provider, model=model)
+                        llm_provider=llm_provider, model=model, audit=audit)
 
 
 @dataclass
@@ -484,6 +500,7 @@ def resume_review(
     *,
     checkpointer: BaseCheckpointSaver,
     clients: ServiceClients | None = None,
+    audit: AuditLog | None = None,
 ) -> DecisionResult:
     """Apply a human reviewer's decision to a paused review. The only path that changes a claim.
 
@@ -491,8 +508,18 @@ def resume_review(
     The reviewer is the token's subject; claims-api checks the role, the high-dollar rule and
     the transition. Nothing is resumed for an invalid token, an unknown thread or a run that
     is not paused, and no LLM is called.
+
+    Every attempt is audited (`human_decision`, default log $AUDIT_DB). If that write fails,
+    AuditError is raised; a status change claims-api already made stands (claims-api audited
+    it in the same transaction).
     """
-    def refused(outcome: str, detail: str, claim_id: str | None = None, waiting: bool = False) -> DecisionResult:
+    audit = audit if audit is not None else auditing.open_audit()
+    action = decision.get("action") if isinstance(decision, dict) and decision.get("action") in hitl.ACTIONS else None
+
+    def refused(outcome: str, detail: str, claim_id: str | None = None, waiting: bool = False,
+                actor: str | None = None, roles: list[str] | None = None, state: dict | None = None) -> DecisionResult:
+        auditing.record_decision(audit, thread_id=thread_id, claim_id=claim_id, outcome=outcome, actor=actor,
+                                 roles=roles, action=action, detail=detail, state=state)
         return DecisionResult(thread_id, claim_id, False, refusal={"outcome": outcome, "detail": detail},
                               awaiting_decision=waiting)
 
@@ -504,12 +531,16 @@ def resume_review(
         if not snap.values:
             return refused("unknown_thread", "no review with this thread_id")
         claim_id = snap.values.get("claim_id")
-        if "human_review" not in snap.next:
-            return refused("not_awaiting_decision", "this review is not waiting for a decision", claim_id)
         try:
             session = hitl.reviewer_session(reviewer_token, clients)
         except AuthError:
-            return refused("unauthorized", "the login token is invalid or expired", claim_id, waiting=True)
+            return refused("unauthorized", "the login token is invalid or expired", claim_id,
+                           waiting="human_review" in snap.next, state=snap.values)
+        who = {"actor": session.principal.subject, "roles": sorted(session.principal.roles)}
+        if "human_review" not in snap.next:
+            return refused("not_awaiting_decision", "this review is not waiting for a decision", claim_id,
+                           state=snap.values, **who)
+        before = len(snap.values.get("decision_attempts") or [])
         payload, redacted = hitl.redact_reason(decision)  # before LangGraph writes it to the checkpoint
         config = {"configurable": {"thread_id": thread_id, hitl.SESSION_KEY: session},
                   "recursion_limit": 10, "run_name": "claim-decision", "tags": ["claim-decision"]}
@@ -520,6 +551,10 @@ def resume_review(
         if own_clients:
             clients.close()
     values = after.values
+    for attempt in (values.get("decision_attempts") or [])[before:]:
+        auditing.record_decision(audit, thread_id=thread_id, claim_id=claim_id, outcome=attempt["outcome"],
+                                 action=attempt.get("action") or action, detail=attempt.get("detail"),
+                                 state=values, reason_pii_redacted=redacted, **who)
     rec = values.get("decision")
     if rec is not None and redacted:
         rec = {**rec, "reason_pii_redacted": redacted}

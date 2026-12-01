@@ -10,14 +10,22 @@
 2. Tests never upload to LangSmith. The services load .env at import, so a test
    run can hold a real LANGSMITH_API_KEY. Any request to a LangSmith host is
    blocked here and fails the run. Tests that check uploads intercept them first.
+
+3. The audit log (Step 2.7) uses a test key and a throwaway database, set before
+   anything loads .env (load_dotenv never overrides), so tests never write to
+   data/local/audit.db or use the real AUDIT_KEY.
 """
 
 import os
+import tempfile
 from urllib.parse import urlparse
 
-import requests
+os.environ["AUDIT_KEY"] = "test-audit-key-" + "k" * 40
+os.environ["AUDIT_DB"] = os.path.join(tempfile.mkdtemp(prefix="audit-tests-"), "audit.db")
 
-import orchestrator  # noqa: F401
+import requests  # noqa: E402
+
+import orchestrator  # noqa: E402,F401
 
 _blocked: list[str] = []
 _original_request = requests.Session.request

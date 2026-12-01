@@ -78,7 +78,7 @@ def services(tmp_path_factory):
     records = [json.loads(line) for line in chunks.read_text(encoding="utf-8").splitlines()]
     build_index(records, set(), open_client(d / "chroma"), HashEmbedder())
 
-    audit = {s: d / f"{s}.jsonl" for s in ("claims", "customer", "policy")}
+    audit = {s: d / f"{s}-audit.db" for s in ("claims", "customer", "policy")}
     apps = {
         "claims": claims_app(ClaimsSettings(claims_db=str(d / "claims.db"), jwt_secret=SECRET, audit_log=str(audit["claims"]))),
         "customer": customer_app(CustomerSettings(

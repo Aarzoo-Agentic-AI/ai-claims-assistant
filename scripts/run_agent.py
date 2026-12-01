@@ -35,6 +35,7 @@ def main() -> int:
     load_dotenv(ROOT / ".env")
     from orchestrator.agent.graph import run_review, start_review
     from orchestrator.agent.hitl import open_checkpointer
+    from guardrails import AuditError
     from orchestrator.llm import LLMConfigError
     from orchestrator.tracing import configure_tracing, flush
 
@@ -49,13 +50,14 @@ def main() -> int:
     answers = {s["claim_id"]: s for s in json.loads((ROOT / "data/seed/scenarios.json").read_text(encoding="utf-8"))}
     print(f"tracing: {'LangSmith project ' + tracing.project + ' (PII redacted)' if tracing.active else 'off'}")
 
-    os.environ.setdefault("CHECKPOINT_DB", str(ROOT / "data/local/checkpoints.db"))  # any working directory
+    os.environ.setdefault("CHECKPOINT_DB", str(ROOT / "data/local/checkpoints.db"))
+    os.environ.setdefault("AUDIT_DB", str(ROOT / "data/local/audit.db"))  # any working directory
     saver = open_checkpointer() if args.pause else None
     failures = 0
     for claim_id in args.claims:
         try:
             r = start_review(claim_id, args.reviewer, checkpointer=saver) if saver else run_review(claim_id, args.reviewer)
-        except LLMConfigError as exc:
+        except (LLMConfigError, AuditError) as exc:  # missing key, or the audit write failed (fail closed)
             print(f"error: {exc}", file=sys.stderr)
             return 2
         rec = r.recommendation

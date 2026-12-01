@@ -12,6 +12,7 @@ LangGraph agent, tools, human-in-the-loop flow and the gateway API for the workb
 | `orchestrator/agent/prompts.py` | ✅ 2.3 | versioned system prompt (`v1`) |
 | `orchestrator/agent/graph.py` | ✅ 2.4–2.6 | the review loop; `start_review()`, `resume_review()`, `run_review()` |
 | `orchestrator/agent/guards.py` | ✅ 2.5 | `phi_guard_in`, `validate_output`, `policy_rules` |
+| `orchestrator/agent/auditing.py` | ✅ 2.7 | `agent_analysis` and `human_decision` audit rows |
 | `orchestrator/agent/hitl.py` | ✅ 2.6 | `human_review` (interrupt), `apply_decision` (reviewer's JWT), SQLite checkpointer |
 | `orchestrator/main.py` | 2.8 | gateway API |
 
@@ -173,7 +174,7 @@ r.status, r.recommendation["recommendation"], r.tool_log, r.usage
   | `high_dollar` | billed > $10,000 | `HIGH_DOLLAR_SENIOR_REVIEW` (decision unchanged) |
   | `phi_in_notes` | PII was tokenized in the notes | `PHI_IN_NOTES` (decision unchanged) |
   | `claim_facts_unavailable` | the claim's flags can't be read | `ESCALATE` |
-- **report:** puts the recommendation, the search evidence, the tool log (names and outcomes, no content) and out-of-scope events in the graph state as plain JSON.
+- **report:** writes the `agent_analysis` audit row (below) and puts the recommendation, the search evidence, the tool log (names and outcomes, no content) and out-of-scope events in the graph state as plain JSON.
 - **Unfinished runs** (`tool_budget_exceeded`, `no_recommendation`, `pii_blocked`, `llm_error`, `step_limit`, `invalid_citation`, `phi_in_output`) end in a code-made `ESCALATE` with `origin: "system"`, the reason, and the flags code knows (injection, PHI in notes, high dollar). `llm_error` carries the exception class and HTTP status only. Every claim reaches the reviewer's queue.
 - **Tracing:** each review is one LangSmith trace, `review CLM-…`, and each decision one `decision CLM-…`, through the redacting client.
 
@@ -208,6 +209,18 @@ d.decided, d.decision, d.refusal, d.awaiting_decision
 - **Secrets and PII on disk:** the token is passed inside a `ReviewerSession` object, because LangGraph copies string config values into checkpoint metadata. The reason is redacted (`[PHONE]`, `[SSN]`) before LangGraph checkpoints the resume value. The checkpoint holds the conversation as the LLM saw it (vault tokens, never raw identifiers; claim codes are PHI). Always resume through `resume_review`.
 - `run_review` is `start_review` with an in-memory checkpointer: the analysis only, nobody can resume it later.
 
+## Audit rows (`agent/auditing.py`)
+
+Written to the shared, hash-chained audit log ([guardrails](../shared/guardrails/README.md#audit-log), `$AUDIT_DB`), next to the services' rows.
+
+- **`agent_analysis`**, by `report`, before the pause: reviewer and role (`start_review(..., reviewer_role=)`), claim, `tools_called`, `phi_fields_accessed` (field names per tool, never values), model, prompt version and SHA-256, `langsmith_run_id`, recommendation, confidence, origin, flags, rules, citations, search IDs, run status, tool failures. **Fail closed:** if the row can't be written, `start_review` raises `AuditError` and the run never reaches the pause, so nobody can decide on an unaudited recommendation.
+- **`human_decision`**, by `resume_review`, for every attempt (refusals, invalid tokens and unknown threads too): who (from the token), action, outcome, detail, `thread_id`, `recommendation_id`, agreement with the agent, counts of PII redacted from the reason. Never the reason text; claims-api stores the redacted reason with the claim and audits the change itself.
+- **`langsmith_run_id`:** each review runs with a fixed run ID, which LangSmith uses as the trace's ID, so an audit row leads straight to its trace. Null when tracing is off.
+
+```powershell
+uv run python scripts/verify_audit.py --claim CLM-2026-1012
+```
+
 ```powershell
 # claims-api running; the run itself also needs customer-api, policy-rag and the LLM
 uv run python scripts/run_agent.py CLM-2026-1012 --pause      # prints the thread_id
@@ -241,6 +254,7 @@ tracing:  LangSmith project ai-claims-assistant (PII redacted)
 - nothing is traced outside `traced()` even when the env turns tracing on
 - live with `GROQ_API_KEY`: Groq accepts the `generateRecommendation` schema
 - the review loop with a scripted chat model against the services in-process: happy path, nudge, budgets, system escalation, PII and error handling, provider-rejected tool calls; a live run with `RUN_LIVE_AGENT=1`
+- the audit trail (`test_hitl.py`): an analysis and a decision in one chain with claims-api's rows, editing one breaks it; the analysis row; the LangSmith run ID; refused and unauthorized attempts; no pause without an analysis row; no PII in any row
 - human in the loop (`test_hitl.py`): the pause changes nothing; resume changes the claim as the token's subject; overrides; agent token, adjuster on a high-dollar claim, invalid payloads, reviewer mismatch and forged tokens refused with the run still paused; no second decision; lost-answer repeat; restart from the SQLite file; no token or raw PII in the checkpoint file
 - the guard nodes: quote matching, citation checks, PII in drafts, every escalation rule (never less cautious), redaction of tool results; and the Step 2.5 Done-when through the graph: 1028 injection escalated and flagged, 1031's raw identifiers in no LLM request and no LangSmith upload, a fake citation escalated
 

@@ -12,7 +12,7 @@ from claims_api.config import Settings
 from claims_api.main import create_app
 from claims_api.seed import seed_claims
 from customer_api.seed import seed_members
-from guardrails import create_token
+from guardrails import AuditLog, create_token
 from sanitization import EntityType, PiiDetector, Sanitizer
 from tokenization import TokenKind, TokenVault
 
@@ -29,7 +29,7 @@ def build(d: Path):
         counts = seed_claims(CLAIMS, load("providers.json"), load("prior_auths.json"), MEMBERS, d / "claims.db", vault)
         seed_members(MEMBERS, d / "customer.db", vault)
         tokens = {m["member_id"]: vault.tokenize(m["member_id"], TokenKind.MEMBER_ID) for m in MEMBERS}
-    settings = Settings(claims_db=str(d / "claims.db"), jwt_secret=SECRET, audit_log=str(d / "audit.jsonl"))
+    settings = Settings(claims_db=str(d / "claims.db"), jwt_secret=SECRET, audit_log=str(d / "audit.db"))
     return settings, tokens, counts
 
 
@@ -57,9 +57,7 @@ AGENT = auth("claims_agent", sub="agent")
 
 
 def audit_events(settings, event=None):
-    path = Path(settings.audit_log)
-    events = [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
-    return [e for e in events if event is None or e["event"] == event]
+    return AuditLog(settings.audit_log, service="test").entries(event=event)
 
 
 def pii_sanitizer():
@@ -301,7 +299,7 @@ def test_status_unchanged_when_audit_fails(fresh, tmp_path, monkeypatch):
     client, _ = fresh
     blocker = tmp_path / "not-a-dir"
     blocker.write_text("")
-    monkeypatch.setattr(client.app.state.audit, "path", blocker / "audit.jsonl")
+    monkeypatch.setattr(client.app.state.audit, "path", blocker / "audit.db")
     assert patch(client, "CLM-2026-1001", auth("adjuster")).status_code == 503
     monkeypatch.undo()
     claim = client.get("/claims/CLM-2026-1001", headers=AGENT).json()

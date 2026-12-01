@@ -126,7 +126,7 @@ POST /search   (headers: Authorization: Bearer <claims_agent JWT>, X-On-Behalf-O
 - **Injection** in the query is detected and recorded in the audit log. A query can't change what's accessible, so it isn't blocked.
 - **`X-On-Behalf-Of`:** the reviewer the agent works for. It's audited only and grants nothing.
 
-**Audit** (`data/local/audit/policy_rag.jsonl`), fail closed:
+**Audit** (the shared, hash-chained log, `AUDIT_DB`, default `data/local/audit.db`), fail closed:
 - each search records the search ID, actor, roles, on-behalf-of, query SHA-256 and length (never the text), plan, date, returned IDs, and blocked IDs with reasons
 - if the record can't be written, nothing is returned (503)
 

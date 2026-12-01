@@ -8,7 +8,7 @@ import pytest
 from langchain_core.messages import ToolMessage
 
 
-from guardrails import verify_token
+from guardrails import AuditLog, verify_token
 from orchestrator.agent import TOOLS, ClaimContext, ServiceClients, ServiceSettings, ToolError, run_config
 from orchestrator.agent.tools import (
     get_claim,
@@ -194,7 +194,7 @@ def test_search_policy_wraps_quotes_and_records_evidence(services):
 def test_search_is_audited_as_the_agent_on_behalf_of_the_reviewer(services):
     ctx = new_ctx(services, "CLM-2026-1012", reviewer="bob.adjuster")
     s = call(search_policy, ctx, query="prior authorization MRI", plan_id="BRONZE-EPO-2026", service_date="2026-10-20")
-    events = [json.loads(l) for l in services["audit"]["policy"].read_text(encoding="utf-8").splitlines()]
+    events = AuditLog(services["audit"]["policy"], service="test").entries(event="policy_search")
     e = next(e for e in events if e.get("search_id") == s["search_id"])
     assert (e["actor"], e["roles"], e["on_behalf_of"]) == ("claims-agent", ["claims_agent"], "bob.adjuster")
 

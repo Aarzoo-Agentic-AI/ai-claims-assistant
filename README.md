@@ -42,11 +42,16 @@ uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_
 
 # JWT_SECRET: signs dev login tokens (at least 32 characters)
 uv run python -c "import secrets; print(secrets.token_urlsafe(48))"
+
+# AUDIT_KEY: signs the audit log's hash chain (at least 32 characters)
+uv run python -c "import secrets; print(secrets.token_urlsafe(48))"
 ```
 
 Paste each value into `.env`. Never commit `.env` and never share the keys.
 
 > **Changing `TOKEN_VAULT_KEY` later** changes every token, and the old vault can no longer be decrypted. Reset with step 6.
+>
+> **Changing `AUDIT_KEY` later** makes every existing audit row fail verification. Keep the key with the log, or start a new log (step 6).
 
 ### 2. Build the local data
 
@@ -114,7 +119,7 @@ uv run python scripts/decide.py <thread_id>                                     
 uv run python scripts/decide.py <thread_id> DENY "No PA on file." --as bob --role adjuster
 ```
 
-This is the only way a claim changes: claims-api checks the reviewer's own token (never the agent's), requires `senior_adjuster` for high-dollar claims such as CLM-2026-1029, and audits every attempt. A refused decision leaves the review waiting. Paused runs are kept in `data/local/checkpoints.db`.
+This is the only way a claim changes: claims-api checks the reviewer's own token (never the agent's), requires `senior_adjuster` for high-dollar claims such as CLM-2026-1029, and audits every attempt. A refused decision leaves the review waiting. Paused runs are kept in `data/local/checkpoints.db`. `uv run python scripts/verify_audit.py --claim <claim_id>` then shows the analysis, the status change and the decision in the audit log.
 
 ### 4. Get a login token and a member token
 
@@ -172,7 +177,7 @@ Decisions change `claims.db`. Re-run `seed_db.py` to reset the queue.
 |---|---|---|
 | `GET /members/{member_token}` | `claims_agent` | plan, eligibility, deductible and OOP; no name, SSN or address |
 | `GET /members/{M-100008 token}/eligibility?date=2026-07-15` | `claims_agent` | `eligible: false`, `reason: coverage_ended` |
-| `GET /members/{member_token}/pii` + header `X-Purpose-Of-Use: payment` | `adjuster` | name, DOB, address, phone, email (never SSN); logged to `data/local/audit/customer_api.jsonl` |
+| `GET /members/{member_token}/pii` + header `X-Purpose-Of-Use: payment` | `adjuster` | name, DOB, address, phone, email (never SSN); logged to the audit log (`data/local/audit.db`) |
 | same `/pii` call | `claims_agent` | `403`: the agent can never see PII (also logged) |
 | `GET /members/M-100001` | any | `404`: plain member IDs are not accepted |
 
@@ -188,7 +193,13 @@ curl.exe -X PATCH -H "Authorization: Bearer $adj" -H "Content-Type: application/
   -d '{\"decision\":\"APPROVED\",\"reason\":\"Meets policy.\"}' http://localhost:8001/claims/CLM-2026-1001/status
 ```
 
-Audit logs: `data/local/audit/claims_api.jsonl`, `customer_api.jsonl` and `policy_rag.jsonl` (one JSON line per read or decision, never PII values).
+**Audit log** (Step 2.7): one append-only, hash-chained table in `data/local/audit.db` for all three services and the orchestrator: every read, search, PII access, analysis and decision attempt, never PII values. To see a claim's trail and check that nothing was changed:
+
+```powershell
+uv run python scripts/verify_audit.py --claim CLM-2026-1001   # timeline, then "chain OK" or "BROKEN at row N"
+```
+
+Keep the printed `head` (`seq:hash`) somewhere else and pass it back with `--expect-head` later: that also catches rows removed from the end.
 
 ### 6. Look at or reset the local databases
 
@@ -210,6 +221,9 @@ Audit logs: `data/local/audit/claims_api.jsonl`, `customer_api.jsonl` and `polic
 Remove-Item data/local/customer.db, data/local/claims.db, data/local/token_vault.db
 uv run python scripts/seed_db.py
 
+# Paused reviews and the audit log (local POC only: a real audit log is never deleted)
+Remove-Item data/local/checkpoints.db, data/local/audit.db
+
 # Policy index (rebuild from the PDFs)
 Remove-Item -Recurse data/local/chroma
 uv run python -m policy_rag.prepare; uv run python -m policy_rag.index
@@ -221,6 +235,9 @@ uv run python -m policy_rag.prepare; uv run python -m policy_rag.index
 |---|---|
 | `TOKEN_VAULT_KEY is not set` | Add it to `.env` (step 1) |
 | `JWT_SECRET must be set to at least 32 characters` | Add or lengthen it in `.env` (step 1) |
+| `AUDIT_KEY must be set to at least 32 characters` | Add it to `.env` (step 1) |
+| `verify_audit.py`: `BROKEN at row 1: contents changed` on an untouched log | `AUDIT_KEY` changed since the rows were written; restore it, or start a new log (step 6) |
+| `503 audit unavailable` | The audit database can't be written (path, permissions, disk); nothing is returned or changed until it can |
 | `customer.db not found` / `claims.db not found` | Run `seed_db.py` (step 2) |
 | `policy_chunks.jsonl … not found. Run: uv run python -m policy_rag.prepare` | Run `prepare` before `index` (step 2) |
 | Policy RAG won't start: `no policy index for tenant …` | Run `policy_rag.prepare` then `policy_rag.index` (step 2) |

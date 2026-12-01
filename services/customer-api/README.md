@@ -41,7 +41,7 @@ GET /members/MBR-2af4606737e4
 | **Authentication** | Bearer JWT (HS256, `JWT_SECRET`), with signature, issuer and expiry checked. Unknown roles in a token are dropped. The service won't start without a 32+ character secret. |
 | **Authorization** | Role check per route. The agent (`claims_agent`) can never call `/pii`. |
 | **Purpose of use** | `/pii` requires an allowed `X-Purpose-Of-Use`. |
-| **Audit, fail closed** | Every `/pii` request (granted or denied) is written to `data/local/audit/customer_api.jsonl`, plus one `detokenize` record per decrypted field. If the record can't be written, no PII is returned (503). Records hold tokens, never values. |
+| **Audit, fail closed** | Every `/pii` request (granted or denied) is written to the shared, hash-chained audit log (`AUDIT_DB`, default `data/local/audit.db`), plus one `detokenize` record per decrypted field. If the record can't be written, no PII is returned (503). Records hold tokens, never values. |
 | **No enumeration** | Unknown and malformed tokens both return `404 member not found`. |
 | **Read-only data access** | The API opens SQLite with `mode=ro`. |
 | **Logs** | Access logs show only the member token. |

@@ -6,8 +6,36 @@ Shared controls used across the pipeline. PII/PHI detection lives in [../sanitiz
 |---|---|---|
 | `injection.py` | ✅ POC | Prompt-injection detection and untrusted-data wrapping |
 | `auth.py` | ✅ POC | Dev JWTs: mint (`scripts/dev_token.py`) and verify; `Principal` with roles |
-| `audit.py` | ✅ POC (JSONL) | `AuditLog.record(event, **fields)`: append-only JSONL with fsync. Raises `AuditError` on failure so callers fail closed. Used by customer-api and claims-api. Step 2.7 adds the hash chain and `verify_chain()` |
+| `audit.py` | ✅ 2.7 | Append-only, hash-chained audit log in SQLite, shared by every service and the orchestrator; `verify_chain()`. Raises `AuditError` on failure so callers fail closed |
 | RBAC | Step 2.8 | Central role/tool matrix (services check roles per route today) |
+
+## Audit log
+
+```python
+from guardrails import AuditLog
+
+audit = AuditLog("data/local/audit.db", service="claims-api")   # key: $AUDIT_KEY (32+ chars), required
+audit.record("claim_status_change", actor="bob", roles=["adjuster"], claim_id="CLM-2026-1012",
+             decision="DENIED", outcome="changed")              # returns the row's seq
+audit.entries(claim_id="CLM-2026-1012")                         # the timeline, oldest first
+audit.verify_chain()   # ChainReport(ok=True, rows=…, head_seq=…, head_hash=…, first_bad_seq=None, problem=None)
+```
+
+- **One table for everything.** `audit_events` in `$AUDIT_DB` (default `data/local/audit.db`), written by claims-api, customer-api, policy-rag and the orchestrator: one chain, one timeline per claim.
+- **Columns** for what an auditor filters on: `seq, ts, service, user, role, action, claim_id, tools_called, phi_fields_accessed, model, prompt_version, langsmith_run_id, decision`. Everything else the caller passes goes to `details` (JSON). `actor`/`roles` arrive as `user`/`role`.
+- **Hash chain.** `hash` = HMAC-SHA256(`AUDIT_KEY`) over the row's fields and the previous row's `hash` (the first row follows 64 zeros). Changing, deleting, inserting or reordering a row breaks the chain from there. The key is never in the database, so rewriting the whole chain needs it too.
+- **No forks.** Each append reads the previous hash and inserts in one `BEGIN IMMEDIATE` transaction; several services and threads can write at once.
+- **Append-only.** Triggers refuse `UPDATE` and `DELETE`. Someone with the file can drop them, which is what the chain is there for.
+- **The end of the log.** Rows cut off the end leave a valid, shorter chain. Keep `head_seq:head_hash` somewhere else and compare (`scripts/verify_audit.py --expect-head`).
+- **Fail closed.** Any write failure raises `AuditError`; callers return no PII and change nothing.
+- **Never PII values:** IDs, tokens, codes, field names, hashes and outcomes only.
+
+```powershell
+uv run python scripts/verify_audit.py                         # rows, head, "chain OK" or "BROKEN at row N" (exit 1)
+uv run python scripts/verify_audit.py --claim CLM-2026-1012   # the claim's timeline first
+```
+
+**Production:** a write-once store or managed ledger (S3 Object Lock, Azure immutable blob, QLDB-style), the key in a KMS/HSM with rotation (a key ID per row), the chain head anchored outside the database on a schedule, retention per HIPAA §164.316(b)(2) (6 years), and alerts on verification failures. Mapping: HIPAA §164.312(b) audit controls, §164.312(c)(1) integrity; NIST AU-2, AU-3, AU-9 (protection of audit information), AU-10 (non-repudiation).
 
 ## Prompt-injection detection (POC)
 

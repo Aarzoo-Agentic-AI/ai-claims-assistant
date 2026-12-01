@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from customer_api.config import Settings
 from customer_api.main import create_app
 from customer_api.seed import seed_members
-from guardrails import create_token
+from guardrails import AuditLog, create_token
 from sanitization import EntityType, PiiDetector, Sanitizer
 from tokenization import TokenKind, TokenVault
 
@@ -29,7 +29,7 @@ def env(tmp_path_factory):
         vault_db=str(d / "vault.db"),
         vault_key=key,
         jwt_secret=SECRET,
-        audit_log=str(d / "audit.jsonl"),
+        audit_log=str(d / "audit.db"),
     )
     with TokenVault(settings.vault_db, key) as vault:
         seed_members(MEMBERS, settings.customer_db, vault)
@@ -43,8 +43,7 @@ def auth(*roles, sub="alice"):
 
 
 def audit_events(settings):
-    path = Path(settings.audit_log)
-    return [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+    return AuditLog(settings.audit_log, service="test").entries()
 
 
 def pii_sanitizer():
@@ -199,7 +198,7 @@ def test_pii_route_fails_closed_when_audit_is_unavailable(env, tmp_path, monkeyp
     client, settings, tokens = env
     blocker = tmp_path / "not-a-dir"
     blocker.write_text("")  # a file where the audit directory should be
-    monkeypatch.setattr(client.app.state.audit, "path", blocker / "audit.jsonl")
+    monkeypatch.setattr(client.app.state.audit, "path", blocker / "audit.db")
     r = client.get(
         f"/members/{tokens['M-100001']}/pii", headers={**auth("adjuster"), "X-Purpose-Of-Use": "payment"}
     )

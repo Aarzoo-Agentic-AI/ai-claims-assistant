@@ -9,12 +9,11 @@ import hashlib
 import json
 import math
 import re
-from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
-from guardrails import create_token
+from guardrails import AuditLog, create_token
 from policy_rag.config import Settings
 from policy_rag.guard import content_hash
 from policy_rag.index import OnnxMiniLM, build_index, collection_name, open_client
@@ -64,7 +63,7 @@ def env(ingested, tmp_path_factory):
     d = tmp_path_factory.mktemp("rag")
     client = open_client(d / "chroma")
     build_index(records, set(), client, HashEmbedder())
-    settings = Settings(chroma_path=str(d / "chroma"), jwt_secret=SECRET, audit_log=str(d / "audit.jsonl"))
+    settings = Settings(chroma_path=str(d / "chroma"), jwt_secret=SECRET, audit_log=str(d / "audit.db"))
     with TestClient(create_app(settings, embedder_factory=HashEmbedder)) as tc:
         yield tc, settings, client
 
@@ -81,8 +80,7 @@ def search(tc, headers=AGENT, **body):
 
 
 def audit_events(settings, event):
-    lines = Path(settings.audit_log).read_text(encoding="utf-8").splitlines()
-    return [e for e in map(json.loads, lines) if e["event"] == event]
+    return AuditLog(settings.audit_log, service="test").entries(event=event)
 
 
 # -------------------------------------------------------------- basics
@@ -216,7 +214,7 @@ def test_fails_closed_when_audit_unavailable(env, tmp_path, monkeypatch):
     tc, *_ = env
     blocker = tmp_path / "f"
     blocker.write_text("")
-    monkeypatch.setattr(tc.app.state.audit, "path", blocker / "audit.jsonl")
+    monkeypatch.setattr(tc.app.state.audit, "path", blocker / "audit.db")
     r = search(tc, query="timely filing", plan_id="GOLD-PPO-2026")
     assert r.status_code == 503 and "quote" not in r.text
 
@@ -252,7 +250,7 @@ def test_get_chunk_not_found_and_not_allowed_look_the_same(env, chunk_id, header
 
 
 def test_refuses_to_start_without_an_index(tmp_path):
-    s = Settings(chroma_path=str(tmp_path / "empty"), jwt_secret=SECRET, audit_log=str(tmp_path / "a.jsonl"))
+    s = Settings(chroma_path=str(tmp_path / "empty"), jwt_secret=SECRET, audit_log=str(tmp_path / "a.db"))
     with pytest.raises(RuntimeError, match="no policy index"):
         with TestClient(create_app(s, embedder_factory=HashEmbedder)):
             pass
@@ -264,7 +262,7 @@ def test_refuses_to_start_with_a_different_embedding_model(env, tmp_path):
     class Other(HashEmbedder):
         name = "other-model"
 
-    s = Settings(chroma_path=settings.chroma_path, jwt_secret=SECRET, audit_log=str(tmp_path / "a.jsonl"))
+    s = Settings(chroma_path=settings.chroma_path, jwt_secret=SECRET, audit_log=str(tmp_path / "a.db"))
     with pytest.raises(RuntimeError, match="was built with"):
         with TestClient(create_app(s, embedder_factory=Other)):
             pass
@@ -283,7 +281,7 @@ def _model_cached() -> bool:
 def test_done_when_with_real_model(ingested, tmp_path):
     _, chunks, _ = ingested
     build_index(list(chunks.values()), set(), open_client(tmp_path / "chroma"), OnnxMiniLM())
-    s = Settings(chroma_path=str(tmp_path / "chroma"), jwt_secret=SECRET, audit_log=str(tmp_path / "a.jsonl"))
+    s = Settings(chroma_path=str(tmp_path / "chroma"), jwt_secret=SECRET, audit_log=str(tmp_path / "a.db"))
     with TestClient(create_app(s)) as tc:
         top = search(tc, query="prior authorization MRI", plan_id="GOLD-PPO-2026").json()["results"][0]
         assert top["citation"] in ("PRIOR-AUTH-LIST-2026 §2.1", "GOLD-PPO-EOC-2026 §7.4")

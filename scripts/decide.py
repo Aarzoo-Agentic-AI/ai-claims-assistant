@@ -29,7 +29,8 @@ def main(argv: list[str] | None = None) -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     load_dotenv(ROOT / ".env")
     os.environ.setdefault("CHECKPOINT_DB", str(ROOT / "data/local/checkpoints.db"))
-    from guardrails import AuthError, create_token
+    os.environ.setdefault("AUDIT_DB", str(ROOT / "data/local/audit.db"))
+    from guardrails import AuditError, AuthError, create_token
     from orchestrator.agent.graph import build_graph, resume_review
     from orchestrator.agent.hitl import ACTIONS, open_checkpointer
 
@@ -61,7 +62,11 @@ def main(argv: list[str] | None = None) -> int:
         except (AuthError, ValueError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
-        d = resume_review(args.thread_id, {"action": args.action, "reason": args.reason}, token, checkpointer=saver)
+        try:
+            d = resume_review(args.thread_id, {"action": args.action, "reason": args.reason}, token, checkpointer=saver)
+        except AuditError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     finally:
         saver.conn.close()
 

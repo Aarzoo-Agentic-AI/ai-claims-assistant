@@ -4,7 +4,7 @@ A human-in-the-loop AI agent that helps adjusters review healthcare claims. It g
 
 - **Timebox:** 2–3 days, local only
 - **Data:** synthetic only, never real PHI
-- **Status:** Day 1 done (Steps 1.1–1.7, checkpoint passed). Day 2: Steps 2.1–2.6 done. Next: Step 2.7 (audit log)
+- **Status:** Day 1 done (Steps 1.1–1.7, checkpoint passed). Day 2: Steps 2.1–2.7 done. Next: Step 2.8 (orchestrator API)
 
 ---
 
@@ -362,12 +362,21 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 - [x] Tests (`test_hitl.py`, 24, scripted LLM, a private copy of the claims DB per test): pause changes nothing and claims-api is never called; resume updates the claim with the token's subject and `recommendation_id`; override recorded; PEND; agent token refused then adjuster succeeds; high-dollar CLM-2026-1029 refused for an adjuster, refusal shown at the next pause, senior succeeds; 7 invalid payloads; reviewer mismatch; forged token not resumed; direct `Command(resume=)` without a token changes nothing; a decided review can't be resumed again; unknown thread; lost-answer repeat; someone else's earlier decision is a conflict; survives a restart (new `SqliteSaver` on the same file); no token and no raw PII in the checkpoint file; step limit still pauses
 - **Done when:** a run pauses, resuming it with `Command(resume={"action":"APPROVE","reviewer":"u1","reason":"ok"})` updates the claim, and nothing changes without resuming. ✅ in the tests above (with `resume_review`, which builds that `Command`; the reviewer must be the token's subject). Also checked by hand with `decide.py` on CLM-2026-1029 against a claims-api on a copy of the DB, scripted LLM: adjuster refused ("a senior adjuster must decide", still waiting), senior adjuster SUBMITTED → APPROVED, a second decision refused (`not_awaiting_decision`), both attempts in claims-api's audit log. A live Groq run with `--pause` is still to do (daily quota)
 
-#### Step 2.7 — Audit log (30 min)
-- [ ] `shared/guardrails/audit.py` (today: POC JSONL `AuditLog`, used by customer-api and claims-api) becomes an append-only SQLite table:
-  - fields: `ts, user, role, claim_id, action, tools_called, phi_fields_accessed, model, prompt_version, langsmith_run_id, decision, prev_hash, hash`
-  - `prev_hash`/`hash` form a hash chain (each row hashes the previous one)
-- [ ] `verify_chain()` function
-- **Done when:** one analysis plus one decision produces audit rows, and editing a row makes `verify_chain()` fail.
+#### Step 2.7 — Audit log (30 min) ✅
+- [x] `shared/guardrails/audit.py` (was: POC JSONL `AuditLog`, one file per service) is now an append-only SQLite table, `audit_events`, in **one shared file** for every service and the orchestrator (`AUDIT_DB`, default `data/local/audit.db`; replaces the three `*_AUDIT_LOG` settings). One chain, one timeline per claim
+  - fields: `seq, ts, service, user, role, action, claim_id, tools_called, phi_fields_accessed, model, prompt_version, langsmith_run_id, decision, details (JSON: everything else), prev_hash, hash`
+  - `prev_hash`/`hash` form a hash chain: `hash` = **HMAC-SHA256** with `AUDIT_KEY` (new in `.env`, never stored in the database) over the row and the previous hash; the first row follows 64 zeros. A plain SHA-256 chain can be recomputed by anyone who can edit the file; this one also needs the key
+  - Appending reads the previous hash and inserts in one `BEGIN IMMEDIATE` transaction (5 s busy wait), so writers in different processes can't fork the chain. A connection per call (`synchronous=FULL`)
+  - Triggers refuse `UPDATE` and `DELETE` (and are recreated on every connection). Dropping them is what the chain detects
+  - Same interface: `record(event, **fields)` (`actor`/`roles` → `user`/`role`), `vault_hook`, `AuditError` on any failure (fail closed). The three services needed no code change, only the path. New: `entries(claim_id=, event=, service=, limit=)` for the Step 2.8/3.x audit view, `rows()`
+  - Without an `AUDIT_KEY` of at least 32 characters the services and the orchestrator refuse to start or run
+- [x] `verify_chain()` → `ChainReport(ok, rows, head_seq, head_hash, first_bad_seq, problem)`: a changed field, a deleted row (renumbered or not), an inserted or forged row, swapped rows, a chain rewritten with another key. Rows cut off the end can't be seen from the chain alone: keep the head (`seq:hash`) elsewhere and compare (`verify_audit.py --expect-head`; production: publish it to write-once storage)
+- [x] Orchestrator rows (`orchestrator/agent/auditing.py`):
+  - `agent_analysis`, written by the `report` node before the pause: reviewer and role, claim, `tools_called`, `phi_fields_accessed` (field names per tool, e.g. `claim.icd10_codes`, `member.eligibility_end`; never values), model, prompt version and SHA-256, `langsmith_run_id` (each review gets a fixed run ID, which LangSmith uses as the trace's ID; null when tracing is off), recommendation, confidence, origin, flags, rules applied, citations, search IDs, run status, tool failures, event names. **Fail closed:** if it can't be written, the run stops before the pause and the review is never offered for a decision
+  - `human_decision`, written by `resume_review` for every attempt, refused ones included (unknown thread, invalid token, not waiting, invalid payload, claims-api refusals): who (from the token), the action, outcome, detail, `thread_id`, `recommendation_id`, agreement with the agent, PII counts redacted from the reason (`PHONE=1`). Never the reason text. claims-api's own `claim_status_change` row stays the authoritative record of the change (same transaction)
+- [x] `scripts/verify_audit.py`: rows, head, `chain OK` or `BROKEN at row N` (exit 1); `--claim` prints the timeline; `--expect-head` compares with a head kept elsewhere
+- [x] Tests: `shared/guardrails/tests/test_audit.py` (23: chain, every column covered, each kind of tampering, triggers, key required, write failure, 6 threads on 3 log objects → 120 rows, one chain); `test_hitl.py` (+6: the Done-when, the analysis row, LangSmith run ID, refused and unauthorized attempts, fail closed, no PII in any row for 1031 with PII in the reason); service tests now read rows with `entries()`. Tests use a test key and a throwaway `AUDIT_DB` (root `conftest.py`)
+- **Done when:** one analysis plus one decision produces audit rows, and editing a row makes `verify_chain()` fail. ✅ `test_one_analysis_and_one_decision_are_audited_in_one_chain`: claims-api's `claims_read`, the orchestrator's `agent_analysis`, claims-api's `claim_status_change`, the orchestrator's `human_decision`, chain OK; editing the decision row breaks it at that row. Also by hand on CLM-2026-1012 (temporary claims-api on a copy of the DB, throwaway key, scripted LLM): `verify_audit.py --claim` showed those 4 rows and `chain OK`; changing row 3's user gave `BROKEN at row 3: contents changed`
 
 #### Step 2.8 — Orchestrator API (45 min)
 - [ ] FastAPI `:8000`:
@@ -452,7 +461,7 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 | Role-based access | JWT roles (`guardrails.auth`) checked per route on every service | HIPAA §164.312(a), §164.312(d), NIST AC-3, IA-2 |
 | No plain PII at rest in the mock APIs | `customer.db` stores vault tokens only; values encrypted in the vault | HIPAA §164.312(a)(2)(iv), NIST SC-28 |
 | Purpose of use + fail-closed audit on PII reads | customer-api `/pii` | HIPAA §164.502(b), §164.312(b), NIST AU-2 |
-| Audit trail (hash chain) | `shared/guardrails/audit.py` | HIPAA §164.312(b), NIST AU |
+| Audit trail (hash chain) | `shared/guardrails/audit.py`: one append-only SQLite table for all services and the orchestrator; HMAC-SHA256 chain with a key kept outside the database; UPDATE/DELETE refused by triggers; `verify_chain()`; fail closed; analysis and every decision attempt recorded with tools, PHI field names, model, prompt version and LangSmith run; never PII values | HIPAA §164.312(b) audit controls, §164.312(c)(1) integrity, NIST AU-2/AU-3/AU-9/AU-10 |
 | Human approval required | LangGraph `interrupt()` (`human_review`), then `apply_decision` with the reviewer's own JWT; claims-api status PATCH accepts only human reviewer roles (never `claims_agent`), senior adjuster over $10,000, allowed transitions only; a refusal pauses again; agreement or override recorded | NIST AI RMF (Manage), state AI-in-insurance laws |
 | Reviewer credentials and PHI in checkpoints | Token passed as an object (never copied into checkpoint metadata), reviewer identity from the token only; reason redacted before it is checkpointed; checkpoints hold tokens, not raw identifiers; file git-ignored (production: encrypted DB, retention purge) | HIPAA §164.312(a)(2)(iv), §164.312(d), minimum necessary, NIST IA-2, SC-28 |
 | Untrusted claim notes | PII tokenized and injection scanned at intake (claims-api seed); `notes_flags` on every claim | OWASP LLM01/LLM02, HIPAA minimum necessary |

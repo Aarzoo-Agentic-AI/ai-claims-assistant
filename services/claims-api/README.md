@@ -73,7 +73,7 @@ On success, the change is written to `status_history` (reviewer, roles, reason w
 | **Untrusted notes** | Scanned for prompt injection at intake and flagged. The text is never executed or obeyed; the orchestrator wraps it in `<untrusted_data>`. |
 | **Minimum necessary** | Fixed response models (`extra="forbid"`). The work queue has no notes or diagnoses; history has no notes. |
 | **Human-only decisions** | Role check plus senior review for high-dollar claims, enforced in the API rather than only flagged in the UI. Only allowed status changes are accepted. |
-| **Audit, fail closed** | Reads and every decision attempt (granted or denied) go to `data/local/audit/claims_api.jsonl`. If the audit write fails, no data is returned and no status changes. |
+| **Audit, fail closed** | Reads and every decision attempt (granted or denied) go to the shared, hash-chained audit log (`AUDIT_DB`, default `data/local/audit.db`; see [guardrails](../../shared/guardrails/README.md#audit-log)). If the audit write fails, no data is returned and no status changes. |
 | **Least privilege on data** | Reads use a read-only SQLite connection; only the decision route writes. |
 | **No enumeration** | Unknown and malformed IDs return 404. |
 

@@ -15,11 +15,14 @@ from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
-from guardrails import create_token
+from pathlib import Path
+
+from guardrails import AuditError, AuditLog, create_token
 from orchestrator.agent import ServiceClients, ServiceSettings, graph as graph_mod, hitl
 from orchestrator.agent.graph import build_graph, resume_review, start_review
 from orchestrator.agent.tools import ClaimContext, run_config, search_policy
 
+ROOT = Path(__file__).resolve().parents[2]
 SECRET = "test-secret-" + "x" * 40  # same as conftest.py
 SETTINGS = ServiceSettings(jwt_secret=SECRET, timeout_s=5.0)
 _ids = itertools.count()
@@ -68,7 +71,7 @@ def svc(services, tmp_path):
     dst = sqlite3.connect(tmp_path / "claims.db")
     src.backup(dst)
     src.close(), dst.close()
-    audit = tmp_path / "claims-audit.jsonl"
+    audit = tmp_path / "audit.db"
     app = create_app(Settings(claims_db=str(tmp_path / "claims.db"), jwt_secret=SECRET, audit_log=str(audit)))
     with TestClient(app) as claims:
         yield {**services, "claims": claims, "claims_audit": audit}
@@ -83,10 +86,7 @@ def claim(svc, claim_id):
 
 
 def status_changes(svc):
-    if not svc["claims_audit"].exists():
-        return []
-    rows = [json.loads(line) for line in svc["claims_audit"].read_text(encoding="utf-8").splitlines()]
-    return [r for r in rows if r.get("event") == "claim_status_change" or r.get("action") == "claim_status_change"]
+    return AuditLog(svc["claims_audit"], service="test").entries(event="claim_status_change")
 
 
 def deny_1012(svc):
@@ -111,16 +111,21 @@ def escalate(claim_id):
     ]
 
 
-def start(svc, claim_id="CLM-2026-1012", turns=None, saver=None):
+def orch_audit(svc):
+    """The orchestrator's log on the same file as this test's claims-api: one chain."""
+    return AuditLog(svc["claims_audit"], service="orchestrator")
+
+
+def start(svc, claim_id="CLM-2026-1012", turns=None, saver=None, audit=None):
     saver = saver or InMemorySaver()
     turns = turns or (deny_1012(svc) if claim_id == "CLM-2026-1012" else escalate(claim_id))
     r = start_review(claim_id, "alice", checkpointer=saver, llm=scripted(*turns), clients=clients(svc),
-                     llm_provider="test", model="scripted")
+                     llm_provider="test", model="scripted", audit=audit or orch_audit(svc), reviewer_role="adjuster")
     return r, saver
 
 
 def resume(svc, r, saver, decision, tok=BOB):
-    return resume_review(r.thread_id, decision, tok, checkpointer=saver, clients=clients(svc))
+    return resume_review(r.thread_id, decision, tok, checkpointer=saver, clients=clients(svc), audit=orch_audit(svc))
 
 
 # ------------------------------------------------------------ the pause
@@ -333,3 +338,112 @@ def test_run_level_step_limit_still_pauses_for_a_human(svc, monkeypatch):
     assert r.awaiting_decision
     d = resume(svc, r, saver, {"action": "PEND", "reason": "Agent did not finish; requesting records."})
     assert d.decided and claim(svc, "CLM-2026-1012")["status"] == "PENDED"
+
+
+# ------------------------------------------------------------ Step 2.7: the audit trail
+
+
+def timeline(svc, claim_id):
+    return [(e["service"], e["event"], e.get("outcome")) for e in orch_audit(svc).entries(claim_id=claim_id)]
+
+
+def test_one_analysis_and_one_decision_are_audited_in_one_chain(svc):
+    """Step 2.7 Done-when: rows for the analysis and the decision; editing one breaks verify_chain()."""
+    r, saver = start(svc)
+    resume(svc, r, saver, {"action": "DENY", "reason": "No PA on file."})
+    t = timeline(svc, "CLM-2026-1012")
+    assert ("orchestrator", "agent_analysis", None) in t
+    assert t[-2:] == [("claims-api", "claim_status_change", "changed"), ("orchestrator", "human_decision", "changed")]
+    assert t.index(("orchestrator", "agent_analysis", None)) < len(t) - 2  # analysis first
+    log = orch_audit(svc)
+    report = log.verify_chain()
+    assert report.ok and report.rows == len(log.rows())
+
+    seq = log.entries(event="human_decision")[-1]["seq"]
+    c = sqlite3.connect(svc["claims_audit"], isolation_level=None)  # someone with the file
+    c.execute("DROP TRIGGER audit_events_no_update")
+    c.execute("UPDATE audit_events SET decision = 'APPROVE' WHERE seq = ?", (seq,))
+    c.close()
+    broken = log.verify_chain()
+    assert not broken.ok and broken.first_bad_seq == seq
+
+
+def test_the_analysis_row(svc):
+    r, _ = start(svc)
+    a = orch_audit(svc).entries(event="agent_analysis")[-1]
+    assert (a["actor"], a["roles"], a["claim_id"], a["model"], a["prompt_version"]) == (
+        "alice", ["adjuster"], "CLM-2026-1012", "scripted", "v1")
+    assert a["tools_called"] == ["getClaim", "searchPolicy", "generateRecommendation"]
+    assert "claim.icd10_codes" in a["phi_fields_accessed"]
+    assert not any(f.startswith("member.") for f in a["phi_fields_accessed"])  # getCustomer was not called
+    assert (a["recommendation"], a["recommendation_id"], a["origin"], a["run_status"]) == (
+        "DENY", r.recommendation["recommendation_id"], "agent", "completed")
+    assert a["agent"] == "claims-agent" and a["citations"] and "langsmith_run_id" not in a  # tracing off
+
+
+def test_the_langsmith_run_id_is_recorded_when_traced(svc, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    @contextmanager
+    def fake_traced(run_name=None, **kw):
+        yield SimpleNamespace(active=True)
+
+    monkeypatch.setattr(graph_mod, "traced", fake_traced)
+    start(svc)
+    run_id = orch_audit(svc).entries(event="agent_analysis")[-1]["langsmith_run_id"]
+    assert len(run_id) == 36 and run_id.count("-") == 4
+
+
+def test_refused_and_unauthorized_attempts_are_audited(svc):
+    r, saver = start(svc)
+    resume(svc, r, saver, {"action": "DENY", "reason": "No PA on file."}, tok=AGENT)
+    resume(svc, r, saver, {"action": "DENY", "reason": "No PA on file."}, tok="not-a-token")
+    resume(svc, r, saver, {"action": "ESCALATE", "reason": "Not sure."})
+    rows = orch_audit(svc).entries(event="human_decision")
+    assert [(e["outcome"], e["actor"], e.get("decision")) for e in rows] == [
+        ("forbidden", "claims-agent", "DENY"), ("unauthorized", None, "DENY"), ("invalid_decision", "bob", None)]
+    assert orch_audit(svc).entries(event="claim_status_change")[-1]["outcome"] == "denied_role"  # claims-api's own row
+    assert all("not-a-token" not in json.dumps(e) for e in orch_audit(svc).entries())
+
+
+def test_no_decision_is_offered_if_the_analysis_cannot_be_audited(svc):
+    class Broken(AuditLog):
+        def record(self, event, **fields):
+            if event == "agent_analysis":
+                raise AuditError("audit write failed: OperationalError")
+            return super().record(event, **fields)
+
+    saver = InMemorySaver()
+    with pytest.raises(AuditError):
+        start(svc, saver=saver, audit=Broken(svc["claims_audit"], service="orchestrator"))
+    threads = {c.config["configurable"]["thread_id"] for c in saver.list(None)}
+    assert len(threads) == 1
+    (tid,) = threads
+    assert build_graph(None, saver).get_state({"configurable": {"thread_id": tid}}).next != ("human_review",)
+    d = resume_review(tid, {"action": "DENY", "reason": "No PA on file."}, BOB, checkpointer=saver,
+                      clients=clients(svc), audit=orch_audit(svc))
+    assert d.refusal["outcome"] == "not_awaiting_decision"
+    assert claim(svc, "CLM-2026-1012")["status"] == "SUBMITTED"
+
+
+def test_no_pii_in_any_audit_row_for_the_phi_claim(svc):
+    """1031 has PII in its notes; the reviewer's reason has PII too. None of it reaches the audit log."""
+    from sanitization import EntityType, PiiDetector, Sanitizer
+
+    members = json.loads((ROOT / "data/seed/members.json").read_text(encoding="utf-8"))
+    det = PiiDetector()
+    det.add_known_values(EntityType.PERSON_NAME, [m["first_name"] for m in members] + [m["last_name"] for m in members])
+    det.add_known_values(EntityType.SSN, [m["ssn"] for m in members])
+    det.add_known_values(EntityType.DOB, [m["dob"] for m in members])
+    det.add_known_values(EntityType.PHONE, [m["phone"] for m in members])
+    r, saver = start(svc, "CLM-2026-1031")
+    d = resume(svc, r, saver, {"action": "PEND", "reason": "Called 555-867-5309 to confirm SSN 123-45-6789; need records."})
+    assert d.decided
+    rows = [{k: v for k, v in e.items() if k not in ("hash", "ts")} for e in orch_audit(svc).entries()]
+    _, findings = Sanitizer(det).sanitize_obj(rows)
+    assert findings == []
+    raw = svc["claims_audit"].read_bytes()
+    assert b"555-867-5309" not in raw and b"123-45-6789" not in raw and b"to confirm SSN" not in raw
+    decision = orch_audit(svc).entries(event="human_decision")[-1]
+    assert decision["reason_pii_redacted"] == "PHONE=1,SSN=1"  # counts, never values
