@@ -94,3 +94,22 @@ class Api:
 
     def list_claims(self, status: str | None = None, limit: int | None = None) -> list[dict]:
         return self._call("GET", "/claims", params={"status": status, "limit": limit})
+
+    def get_claim(self, claim_id: str) -> dict:
+        return self._call("GET", f"/claims/{claim_id}")
+
+    def latest_review(self, claim_id: str) -> dict | None:
+        """The claim's latest review, or None if it has never been reviewed."""
+        try:
+            return self._call("GET", f"/claims/{claim_id}/review")
+        except ApiError as e:
+            if e.status == 404:
+                return None
+            raise
+
+    def start_review(self, claim_id: str) -> dict:
+        """202 {thread_id, claim_id, status: queued, poll}."""
+        return self._call("POST", f"/agent/run/{claim_id}")
+
+    def get_review(self, thread_id: str) -> dict:
+        return self._call("GET", f"/agent/{thread_id}")

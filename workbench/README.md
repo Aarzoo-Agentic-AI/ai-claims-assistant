@@ -10,8 +10,10 @@ The adjuster UI, built with Streamlit, on port 8501. It talks only to the orches
 | `workbench/roles.py` | ✅ 3.1 | role labels and what each role may do; page visibility from `guardrails.rbac` |
 | `workbench/ui.py` | ✅ 3.1 | `plain()` (API and claim text shown as written), error display |
 | `workbench/queue.py` | ✅ 3.2 | the queue's rules: masked member, flags, order, reuse within the session |
+| `workbench/review.py` | ✅ 3.3 | the review page's rules: open claim, review kept in the session, polling, labels |
 | `views/login.py` | ✅ 3.1 | sign in as a demo user |
-| `views/claims.py` | ✅ 3.2 | the work queue: table and status filter (opening a claim: Step 3.3) |
+| `views/claims.py` | ✅ 3.2 | the work queue: table, status filter, Open claim (3.3) |
+| `views/review.py` | ✅ 3.3 | claim details, evidence, AI recommendation; Analyze |
 | `views/audit.py` | 3.1 placeholder → 3.5 | the audit trail (auditor only) |
 | `.streamlit/config.toml` | ✅ 3.1 | server settings (see below) |
 
@@ -26,7 +28,7 @@ uv run streamlit run workbench/app.py      # http://localhost:8501
 It needs the orchestrator API (`uv run uvicorn orchestrator.main:app --port 8000`) with `DEV_LOGIN=true`, and the three services behind it (see the root README). If the orchestrator is not on `http://localhost:8000`, set `ORCHESTRATOR_URL` in the shell before starting. The workbench reads no other setting and **holds no secrets**: no `JWT_SECRET`, `AUDIT_KEY` or LLM key.
 
 ```powershell
-uv run pytest workbench          # 35 tests, headless (Streamlit's AppTest), no API needed
+uv run pytest workbench          # 49 tests, headless (Streamlit's AppTest), no API needed
 ```
 
 ## Sign-in and the session
@@ -44,10 +46,21 @@ uv run pytest workbench          # 35 tests, headless (Streamlit's AppTest), no 
 - **Status filter:** Submitted by default; the API does the filtering (and claims-api audits each query). Oldest received first. At most 200 rows; a note says when to narrow the filter.
 - The list is reused within your session for up to 60 seconds, so clicking around doesn't fetch (and audit) it again. **Refresh** fetches it now.
 
+## The claim review page
+
+Select a row in the queue, then **Open claim**. Three columns, left to right (top to bottom on a narrow screen), so the evidence comes before the verdict:
+
+- **Claim details:** codes, amounts, dates, provider and network, prior authorization. The notes are shown exactly as written in a box (tokenized, untrusted), with a warning if they tried to instruct the reviewer or the AI. Adjusters get the member's contact details in a collapsed "access is audited" section, because the API sends them only to adjusters.
+- **Evidence:** the tools the agent called (failures shown) and every policy passage it retrieved; the ones it cites are marked "cited".
+- **AI recommendation:** "AI recommendation. Final decision is yours.", the decision, a confidence badge (High ≥ 0.85, Medium, Low < 0.7), why it was escalated by the system or changed by a rule, the rationale, the checks, risk flags, missing information, and the **citations**: open one to see the quoted line and the full passage.
+
+**Analyze** (adjusters only) starts an AI review; the page shows "Analyzing…" with the elapsed time and checks every 5 seconds (1 to 4 minutes on Groq). You can leave the page and come back: the claim's latest review is found again, even after the orchestrator restarts. While a review waits for a decision there's no second Analyze; the decision buttons come in Step 3.4.
+
 ## Safety rules for pages
 
 - **Never cache API data** with `st.cache_data` or `st.cache_resource`. Streamlit's caches are shared by every user of the server, and these responses are PHI scoped to one person's role.
 - **Data kept in the session is cleared on sign-out.** Any sign-out (manual, idle, expiry, 401) deletes everything in the session except the reason, so later pages can keep data there safely.
+- **AI output is untrusted too:** the rationale, quotes and passages go through `plain()` like claim data; claim notes go in a code box.
 - **Show API and claim text with `plain()`**, which escapes markdown, so data can't add links, formatting, `:color[...]` or `:material/...:` directives. `unsafe_allow_html` is never used.
 - No personal data in URLs or logs. Errors show the API's message only; tracebacks stay in the server console.
 

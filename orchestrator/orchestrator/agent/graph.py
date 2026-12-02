@@ -433,7 +433,10 @@ def start_review(
     thread_id = thread_id or str(uuid.uuid4())
     run_id = uuid.uuid4()  # the LangSmith trace's ID, so the audit row points at it
     config = run_config(ctx, recursion_limit=RECURSION_LIMIT, run_name="claim-review", run_id=run_id,
-                        tags=["claim-review", f"prompt:{ctx.prompt.version}"], configurable={"thread_id": thread_id})
+                        tags=["claim-review", f"prompt:{ctx.prompt.version}"],
+                        # claim_id is copied into each checkpoint's metadata, so a claim's review can be
+                        # found again after a restart (API: GET /claims/{id}/review). An ID, not PII.
+                        configurable={"thread_id": thread_id, "claim_id": claim_id})
     start = time.perf_counter()
     try:
         with traced(run_name=f"review {claim_id}", claim_id=claim_id, prompt_version=ctx.prompt.version,

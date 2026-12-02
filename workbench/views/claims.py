@@ -1,8 +1,9 @@
-"""The work queue (Step 3.2): every claim's summary, no personal data. Opening a claim comes in Step 3.3."""
+"""The work queue (Step 3.2): every claim's summary, no personal data. Select a row to open the claim (Step 3.3)."""
 
 import streamlit as st
 
 from workbench import queue
+from workbench import review as rv
 from workbench.api import ApiError
 from workbench.ui import api, show_error
 
@@ -28,11 +29,14 @@ st.caption(f"Showing {len(claims)} claims, oldest received first.")
 if len(claims) >= queue.LIMIT:
     st.info(f"Only the first {queue.LIMIT} are shown. Narrow the status filter to see the rest.")
 
-st.dataframe(
-    queue.table_rows(claims),
+rows = queue.table_rows(claims)
+event = st.dataframe(
+    rows,
     hide_index=True,
     width="stretch",
     key="queue_table",
+    on_select="rerun",
+    selection_mode="single-row",
     column_order=queue.COLUMNS,
     column_config={
         "Billed": st.column_config.NumberColumn("Billed", format="dollar"),
@@ -41,3 +45,9 @@ st.dataframe(
                                                            "notes flagged for prompt injection"),
     },
 )
+
+chosen = rv.selected_claim(list(event.selection.rows), rows)
+if st.button(f"Open claim {chosen}" if chosen else "Open claim", type="primary", icon=":material/open_in_new:",
+             key="open_claim", disabled=chosen is None, help="Select a row in the table first"):
+    rv.open_claim(st.session_state, chosen)
+    st.switch_page("views/review.py")

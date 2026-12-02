@@ -244,7 +244,8 @@ Needs `JWT_SECRET`, `AUDIT_KEY` and (for login) `DEV_LOGIN=true` in `.env`, and 
 | `GET /claims?status=&limit=` | adjuster, senior, clinical_reviewer, auditor | claims-api queue, with your token |
 | `GET /claims/{id}` | same | claim detail; adjuster roles also get `member_contact` (customer-api `/pii`, audited, never the SSN) |
 | `POST /agent/run/{claim_id}` | adjuster, senior | 202 `{thread_id, poll}`; the review runs in the background (2 at once, 10 in flight, one per claim) |
-| `GET /agent/{thread_id}` | reviewer roles, auditor | `queued` / `running` / `awaiting_decision` (+ recommendation, `review`) / `decided` (+ `decision`) / `failed` (+ `error` code) |
+| `GET /agent/{thread_id}` | reviewer roles, auditor | `queued` / `running` / `awaiting_decision` (+ recommendation, `review`) / `decided` (+ `decision`) / `failed` (+ `error` code); finished reviews also carry `evidence` (each policy passage the agent retrieved, once) and `tool_log` (tool and outcome) |
+| `GET /claims/{id}/review` | reviewer roles, auditor | the claim's latest review (same shape), from this process's jobs, else the saved checkpoints (`claim_id` is in each checkpoint's metadata), so it is found after a restart; 404 if none |
 | `POST /agent/{thread_id}/resume` `{action, reason}` | adjuster, senior | the decision, with your token; 403/409 keep claims-api's reason and the review keeps waiting |
 | `GET /audit?claim_id=` | auditor | the claim's audit rows and the chain check; the read is audited |
 

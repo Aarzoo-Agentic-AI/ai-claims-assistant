@@ -185,6 +185,7 @@ ROUTES = {  # route: roles allowed
     ("GET", "/claims/CLM-2026-1001"): {"adjuster", "senior_adjuster", "clinical_reviewer", "auditor"},
     ("POST", "/agent/run/CLM-2026-9999"): {"adjuster", "senior_adjuster"},  # unknown claim: 404 when allowed
     ("GET", f"/agent/{NO_THREAD}"): {"adjuster", "senior_adjuster", "clinical_reviewer", "auditor"},
+    ("GET", "/claims/CLM-2026-1001/review"): {"adjuster", "senior_adjuster", "clinical_reviewer", "auditor"},
     ("POST", f"/agent/{NO_THREAD}/resume"): {"adjuster", "senior_adjuster"},
     ("GET", "/audit?claim_id=CLM-2026-1001"): {"auditor"},
 }
@@ -208,6 +209,7 @@ def test_invalid_ids_are_rejected(api):
     h = login(api.c, "alice")
     assert api.c.get("/claims/1001", headers=h).status_code == 422
     assert api.c.get("/agent/not-a-uuid", headers=h).status_code == 422
+    assert api.c.get("/claims/1001/review", headers=h).status_code == 422
     assert api.c.get("/audit?claim_id=x", headers=login(api.c, "ada")).status_code == 422
 
 
@@ -277,6 +279,68 @@ def test_login_run_resume_audit(api):
     analysis = next(e for e in body["entries"] if e["event"] == "agent_analysis")
     assert (analysis["actor"], analysis["roles"]) == ("alice", ["adjuster"])
     assert body["chain"]["ok"] and body["chain"]["rows"] >= len(body["entries"])
+
+
+def test_a_paused_review_shows_its_evidence(api):
+    """Step 3.3: the reviewer sees what the agent saw: each retrieved passage once, and each tool call."""
+    tid, alice = run(api, "CLM-2026-1012", deny_1012(api.svc.clients))
+    review = wait(api.c, tid, alice)
+    cited = review["recommendation"]["policy_citations"][0]
+    ev = {e["chunk_id"]: e for e in review["evidence"]}
+    assert cited["chunk_id"] in ev and len(ev) == len(review["evidence"])  # no duplicates
+    passage = ev[cited["chunk_id"]]
+    assert set(passage) == {"chunk_id", "citation", "doc_id", "section", "text"}
+    assert " ".join(cited["quote"].split()) in " ".join(passage["text"].split())
+    assert [t["tool"] for t in review["tool_log"]] == ["getClaim", "searchPolicy", "generateRecommendation"]
+    assert all(t["outcome"] == "ok" for t in review["tool_log"])
+    carol = api.c.get(f"/agent/{tid}", headers=login(api.c, "carol")).json()
+    assert carol["evidence"] == review["evidence"]  # readers see it too; no PII in policy text
+
+
+def test_the_claims_latest_review(api):
+    alice = login(api.c, "alice")
+    r = api.c.get("/claims/CLM-2026-1001/review", headers=alice)
+    assert (r.status_code, r.json()["detail"]) == (404, "no review for this claim")
+
+    tid1, _ = run(api, "CLM-2026-1001", escalate("CLM-2026-1001"))
+    wait(api.c, tid1, alice)
+    latest = api.c.get("/claims/CLM-2026-1001/review", headers=alice).json()
+    assert (latest["thread_id"], latest["status"]) == (tid1, "awaiting_decision")
+    assert latest["recommendation"]["recommendation"] == "ESCALATE" and latest["started_by"] == "alice"
+    api.c.post(f"/agent/{tid1}/resume", headers=alice, json={"action": "PEND", "reason": "Need records."})
+    assert api.c.get("/claims/CLM-2026-1001/review", headers=alice).json()["status"] == "decided"
+
+    tid2, _ = run(api, "CLM-2026-1001", escalate("CLM-2026-1001"))  # a second review of the same claim
+    wait(api.c, tid2, alice)
+    assert api.c.get("/claims/CLM-2026-1001/review", headers=alice).json()["thread_id"] == tid2
+    other = api.c.get("/claims/CLM-2026-1012/review", headers=alice)
+    assert other.status_code == 404  # never another claim's review
+
+
+def test_the_latest_review_is_found_after_a_restart(svc, tmp_path):
+    """Jobs live in memory; the checkpoints are saved. A fresh app finds the waiting review from them."""
+    saver = InMemorySaver()
+    llm = Scripted(messages=iter([]))
+    s = ApiSettings(jwt_secret=SECRET, dev_login=True)
+    first = create_app(s, llm=llm, llm_provider="test", model="scripted", clients=svc.clients,
+                       checkpointer=saver, audit=svc.audit)
+    with TestClient(first) as c:
+        h = login(c, "alice")
+        llm.play(escalate("CLM-2026-1001"))
+        tid = c.post("/agent/run/CLM-2026-1001", headers=h).json()["thread_id"]
+        wait(c, tid, h)
+        llm.play(escalate("CLM-2026-1012"))
+        other = c.post("/agent/run/CLM-2026-1012", headers=h).json()["thread_id"]
+        wait(c, other, h)
+    again = create_app(s, llm=llm, llm_provider="test", model="scripted", clients=svc.clients,
+                       checkpointer=saver, audit=svc.audit)
+    with TestClient(again) as c:
+        r = c.get("/claims/CLM-2026-1001/review", headers=login(c, "sam"))
+        assert r.status_code == 200
+        body = r.json()
+        assert (body["thread_id"], body["status"], body["claim_id"]) == (tid, "awaiting_decision", "CLM-2026-1001")
+        assert body["started_by"] is None  # who started it was this process's memory only
+        assert c.get("/claims/CLM-2026-1012/review", headers=login(c, "sam")).json()["thread_id"] == other
 
 
 def test_a_decided_review_cannot_be_decided_again(api):

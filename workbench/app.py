@@ -1,4 +1,4 @@
-"""AI Claims Assistant workbench (Step 3.1). Streamlit on :8501.
+"""AI Claims Assistant workbench (Steps 3.1–3.3). Streamlit on :8501.
 
     uv run streamlit run workbench/app.py
 
@@ -36,7 +36,8 @@ else:
         st.container(key="who").markdown(f"**{plain(s.user)}**  \n{label(s.role)}")
         st.button("Sign out", icon=":material/logout:", key="sign_out",
                   on_click=ws.sign_out, args=(state,))
-    pages = [st.Page("views/claims.py", title="Claims", icon=":material/list_alt:", default=True)]
+    pages = [st.Page("views/claims.py", title="Claims", icon=":material/list_alt:", default=True),
+             st.Page("views/review.py", title="Claim review", icon=":material/rate_review:")]
     if can(s.role, "audit:read"):
         pages.append(st.Page("views/audit.py", title="Audit", icon=":material/policy:"))
 

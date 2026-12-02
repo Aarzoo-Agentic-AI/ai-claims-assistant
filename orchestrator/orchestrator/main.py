@@ -7,7 +7,8 @@
     GET  /claims                      work queue (claims-api, with the caller's token)
     GET  /claims/{claim_id}           claim detail; adjusters also get the member's contact details
     POST /agent/run/{claim_id}        start an AI review in the background → 202 {thread_id}
-    GET  /agent/{thread_id}           queued | running | awaiting_decision | decided | failed
+    GET  /agent/{thread_id}           queued | running | awaiting_decision | decided | failed (+ evidence)
+    GET  /claims/{claim_id}/review    the claim's latest review, also after a restart
     POST /agent/{thread_id}/resume    the human decision {action, reason} (the only way a claim changes)
     GET  /audit?claim_id=             auditor only: the claim's audit trail and the chain check
 
@@ -145,6 +146,9 @@ class ReviewOut(_Strict):
     review: dict[str, Any] | None = None  # what the reviewer is shown while paused
     decision: dict[str, Any] | None = None
     last_refusal: dict[str, Any] | None = None
+    # What the agent saw: each policy passage it retrieved (once), and each tool call's outcome.
+    evidence: list[dict[str, Any]] | None = None
+    tool_log: list[dict[str, Any]] | None = None
     error: str | None = None  # failed runs: a short code only
     started_by: str | None = None
     started_at: str | None = None
@@ -403,25 +407,27 @@ def create_app(
         thread_id: str = Path(pattern=THREAD_ID_RE),
         p: Principal = Depends(require("agent:status")),
     ) -> ReviewOut:
-        """Where the review is. `awaiting_decision` includes the recommendation and what the reviewer is shown."""
-        st = request.app.state
-        job: Job | None = st.jobs.by_thread.get(thread_id)
-        base = {"thread_id": thread_id, "started_by": job.started_by if job else None,
-                "started_at": job.started_at if job else None}
-        if job is not None and job.status in ("queued", "running", "failed"):
-            return ReviewOut(**base, claim_id=job.claim_id, status=job.status, error=job.error)
-        snap = st.graph.get_state({"configurable": {"thread_id": thread_id}})
-        v = snap.values
-        if not v:
+        """Where the review is. `awaiting_decision` includes the recommendation, what the reviewer is shown,
+        and the evidence: the policy passages the agent retrieved and the tools it called."""
+        out = _review_out(request.app.state, thread_id)
+        if out is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "review not found")
-        common = dict(base, claim_id=v.get("claim_id"), run_status=v.get("status"), stop_reason=v.get("stop_reason"),
-                      recommendation=v.get("recommendation"), decision=v.get("decision"), last_refusal=v.get("refusal"))
-        if "human_review" in snap.next:
-            shown = snap.tasks[0].interrupts[0].value if snap.tasks and snap.tasks[0].interrupts else None
-            return ReviewOut(**common, status="awaiting_decision", review=shown)
-        if v.get("decision"):
-            return ReviewOut(**common, status="decided")
-        return ReviewOut(**common, status="failed", error="review_incomplete")
+        return out
+
+    @app.get("/claims/{claim_id}/review", response_model=ReviewOut, tags=["agent"])
+    def latest_review(
+        request: Request,
+        claim_id: str = Path(pattern=CLAIM_ID_PATTERN),
+        p: Principal = Depends(require("agent:status")),
+    ) -> ReviewOut:
+        """The claim's latest review: running, waiting for a decision or decided. Found from this process's
+        reviews first, then from the saved checkpoints, so a waiting review is found again after a restart."""
+        st = request.app.state
+        thread_id = _latest_thread(st, claim_id)
+        out = _review_out(st, thread_id) if thread_id else None
+        if out is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "no review for this claim")
+        return out
 
     @app.post("/agent/{thread_id}/resume", response_model=DecisionOut, tags=["agent"])
     def resume(
@@ -482,6 +488,51 @@ _REFUSAL_STATUS = {
     "invalid_request": status.HTTP_422_UNPROCESSABLE_CONTENT,
     "service_unavailable": status.HTTP_503_SERVICE_UNAVAILABLE,
 }
+
+
+def _evidence(searches: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Each passage the agent retrieved, once, in the order it first saw it. Policy text only."""
+    seen: dict[str, dict[str, Any]] = {}
+    for s in searches or []:
+        for r in s.get("results", []):
+            if r.get("chunk_id") and r["chunk_id"] not in seen:
+                seen[r["chunk_id"]] = {k: r.get(k) for k in ("chunk_id", "citation", "doc_id", "section", "text")}
+    return list(seen.values())
+
+
+def _review_out(st: Any, thread_id: str) -> ReviewOut | None:
+    job: Job | None = st.jobs.by_thread.get(thread_id)
+    base = {"thread_id": thread_id, "started_by": job.started_by if job else None,
+            "started_at": job.started_at if job else None}
+    if job is not None and job.status in ("queued", "running", "failed"):
+        return ReviewOut(**base, claim_id=job.claim_id, status=job.status, error=job.error)
+    snap = st.graph.get_state({"configurable": {"thread_id": thread_id}})
+    v = snap.values
+    if not v:
+        return None
+    common = dict(base, claim_id=v.get("claim_id"), run_status=v.get("status"), stop_reason=v.get("stop_reason"),
+                  recommendation=v.get("recommendation"), decision=v.get("decision"), last_refusal=v.get("refusal"),
+                  evidence=_evidence(v.get("evidence")), tool_log=v.get("tool_log"))
+    if "human_review" in snap.next:
+        shown = snap.tasks[0].interrupts[0].value if snap.tasks and snap.tasks[0].interrupts else None
+        return ReviewOut(**common, status="awaiting_decision", review=shown)
+    if v.get("decision"):
+        return ReviewOut(**common, status="decided")
+    return ReviewOut(**common, status="failed", error="review_incomplete")
+
+
+def _latest_thread(st: Any, claim_id: str) -> str | None:
+    """This process's newest review of the claim, else the newest saved one (checkpoint metadata)."""
+    with st.jobs.lock:
+        mine = [j for j in st.jobs.by_thread.values() if j.claim_id == claim_id]
+    if mine:
+        return mine[-1].thread_id  # dicts keep insertion order: the last one started
+    newest = None
+    for t in st.checkpointer.list(None, filter={"claim_id": claim_id}):
+        ts = t.checkpoint.get("ts", "")
+        if newest is None or ts > newest[0]:
+            newest = (ts, t.config["configurable"]["thread_id"])
+    return newest[1] if newest else None
 
 
 def _llm(st: Any) -> tuple[BaseChatModel, str | None, str | None]:
