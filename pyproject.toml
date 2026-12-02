@@ -11,6 +11,7 @@ dependencies = [
     "policy-rag",
     "sanitization",
     "tokenization",
+    "workbench",
 ]
 
 [dependency-groups]
@@ -29,6 +30,7 @@ members = [
     "shared/guardrails",
     "shared/sanitization",
     "shared/tokenization",
+    "workbench",
 ]
 
 [tool.uv.sources]
@@ -39,7 +41,8 @@ orchestrator = { workspace = true }
 policy-rag = { workspace = true }
 sanitization = { workspace = true }
 tokenization = { workspace = true }
+workbench = { workspace = true }
 
 [tool.pytest.ini_options]
-testpaths = ["shared", "services", "orchestrator"]
+testpaths = ["shared", "services", "orchestrator", "workbench"]
 addopts = "--import-mode=importlib"

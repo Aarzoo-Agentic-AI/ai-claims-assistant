@@ -1,0 +1,26 @@
+# Workbench settings (Step 3.1). Read from this folder wherever you start the app.
+
+[server]
+port = 8501
+address = "localhost"          # this machine only
+headless = true                # no browser auto-open, no email prompt
+showEmailPrompt = false
+enableXsrfProtection = true    # Streamlit's default, stated
+enableCORS = true              # Streamlit's default: no cross-origin access, stated
+runOnSave = false
+maxUploadSize = 1              # MB; the workbench has no uploads
+enableStaticServing = false
+
+[browser]
+gatherUsageStats = false       # no telemetry
+serverAddress = "localhost"
+
+[client]
+showErrorDetails = "none"      # tracebacks stay in the server console, never the browser
+toolbarMode = "viewer"         # no rerun / clear cache / deploy menu
+
+[runner]
+magicEnabled = false           # nothing is displayed unless a page asks for it
+
+[global]
+developmentMode = false

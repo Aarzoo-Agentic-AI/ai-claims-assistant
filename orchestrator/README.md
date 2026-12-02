@@ -239,6 +239,7 @@ Needs `JWT_SECRET`, `AUDIT_KEY` and (for login) `DEV_LOGIN=true` in `.env`, and 
 
 | Route | Who (`guardrails.rbac`) | What |
 |---|---|---|
+| `GET /auth/demo-users` | anyone, `DEV_LOGIN=true` only | the users login accepts, `[{user, role}]`, for the workbench's login page (404 when dev login is off) |
 | `POST /auth/login` `{username}` | anyone, `DEV_LOGIN=true` only | 30-minute JWT for a demo user: `alice`/`bob` adjuster, `sam` senior_adjuster, `carol` clinical_reviewer, `ada` auditor. The role comes from the user, never the request |
 | `GET /claims?status=&limit=` | adjuster, senior, clinical_reviewer, auditor | claims-api queue, with your token |
 | `GET /claims/{id}` | same | claim detail; adjuster roles also get `member_contact` (customer-api `/pii`, audited, never the SSN) |
@@ -251,7 +252,7 @@ Needs `JWT_SECRET`, `AUDIT_KEY` and (for login) `DEV_LOGIN=true` in `.env`, and 
 
 - **Your token is forwarded** for the queue, the claim, the PII and the decision: each service checks and audits you. The agent uses its own `claims_agent` token for its tools.
 - **Errors:** a service's 4xx keeps its status and reason; anything else is 502/503 with the service name only. A failed review reports a code, never the exception.
-- **CORS:** `http://localhost:3000` only, no cookies. Every response is `no-store`.
+- **No CORS:** the workbench (Streamlit) calls the API from its server, so no browser origin is allowed (`ApiSettings.cors_origins` is empty). No cookies; every response is `no-store`.
 - **Shutdown:** Ctrl+C waits for a running review to finish; press it again to stop at once (the review is lost, the claim unchanged).
 
 ## Smoke test

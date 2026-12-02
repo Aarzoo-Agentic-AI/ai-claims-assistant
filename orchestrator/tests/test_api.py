@@ -168,6 +168,13 @@ def test_logins_are_audited_without_the_attempted_name(api):
 def test_login_is_off_unless_dev_login(svc, tmp_path):
     with TestClient(make_app(svc, tmp_path, Scripted(messages=iter([])), dev_login=False)) as c:
         assert c.post("/auth/login", json={"username": "alice"}).status_code == 404
+        assert c.get("/auth/demo-users").status_code == 404
+
+
+def test_demo_users_for_the_login_page(api):
+    r = api.c.get("/auth/demo-users")
+    assert r.status_code == 200 and {(u["user"], u["role"]) for u in r.json()} == set(DEMO_USERS.items())
+    assert "claims_agent" not in r.text
 
 
 # ------------------------------------------------------------ who may call what
@@ -347,15 +354,14 @@ def test_unknown_review_is_404(api):
 # ------------------------------------------------------------ CORS and headers
 
 
-def test_cors_allows_the_workbench_only(api):
+def test_no_browser_origin_is_allowed(api):
+    """The workbench calls the API from its server (Streamlit), so CORS allows nothing."""
     pre = {"Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "authorization,content-type"}
-    ok = api.c.options("/agent/run/CLM-2026-1001", headers={"Origin": "http://localhost:3000", **pre})
-    assert ok.status_code == 200 and ok.headers["access-control-allow-origin"] == "http://localhost:3000"
-    assert "access-control-allow-credentials" not in ok.headers
-    bad = api.c.options("/agent/run/CLM-2026-1001", headers={"Origin": "https://evil.example", **pre})
-    assert "access-control-allow-origin" not in bad.headers
-    got = api.c.get("/health", headers={"Origin": "https://evil.example"})
-    assert "access-control-allow-origin" not in got.headers
+    for origin in ("http://localhost:3000", "http://localhost:8501", "https://evil.example"):
+        r = api.c.options("/agent/run/CLM-2026-1001", headers={"Origin": origin, **pre})
+        assert "access-control-allow-origin" not in r.headers
+        got = api.c.get("/health", headers={"Origin": origin})
+        assert "access-control-allow-origin" not in got.headers
 
 
 def test_errors_do_not_leak_internals(api, monkeypatch):

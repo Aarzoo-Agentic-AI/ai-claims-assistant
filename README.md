@@ -4,7 +4,7 @@ An AI agent that helps claims adjusters review healthcare claims. It gathers cla
 
 > ⚠️ **Proof of concept.** Uses synthetic data only. Not certified HIPAA-compliant. Do not use with real PHI.
 
-**Stack:** LangGraph · FastAPI · Next.js · ChromaDB · LangSmith · Groq (switchable to OpenAI or Claude)
+**Stack:** LangGraph · FastAPI · Streamlit · ChromaDB · LangSmith · Groq (switchable to OpenAI or Claude)
 
 ## Layout
 
@@ -14,7 +14,7 @@ An AI agent that helps claims adjusters review healthcare claims. It gathers cla
 | `services/customer-api` | Mock Customer API (:8002) |
 | `services/policy-rag` | Policy RAG over ChromaDB (:8003) |
 | `orchestrator` | LangGraph agent and gateway API (:8000) |
-| `workbench` | Next.js adjuster UI (:3000) |
+| `workbench` | Streamlit adjuster UI (:8501) |
 | `shared/sanitization` | PII/PHI detection and redaction |
 | `shared/tokenization` | Token vault for identifiers |
 | `shared/guardrails` | Prompt-injection filter, RBAC, audit |
@@ -86,7 +86,17 @@ Then the orchestrator API (Step 2.8), in a fourth terminal:
 uv run uvicorn orchestrator.main:app --port 8000 --reload   # Orchestrator API, Swagger at http://localhost:8000/docs
 ```
 
-It needs `JWT_SECRET`, `AUDIT_KEY` and `DEV_LOGIN=true` in `.env`. In Swagger: `POST /auth/login` with `{"username": "alice"}` (or `bob`; `sam` senior adjuster, `carol` clinical reviewer, `ada` auditor), copy `access_token`, click **Authorize**, then `POST /agent/run/CLM-2026-1012`, poll `GET /agent/{thread_id}` until `awaiting_decision`, decide with `POST /agent/{thread_id}/resume`, and log in as `ada` for `GET /audit?claim_id=CLM-2026-1012`. The workbench (:3000) comes on Day 3.
+It needs `JWT_SECRET`, `AUDIT_KEY` and `DEV_LOGIN=true` in `.env`. In Swagger: `POST /auth/login` with `{"username": "alice"}` (or `bob`; `sam` senior adjuster, `carol` clinical reviewer, `ada` auditor), copy `access_token`, click **Authorize**, then `POST /agent/run/CLM-2026-1012`, poll `GET /agent/{thread_id}` until `awaiting_decision`, decide with `POST /agent/{thread_id}/resume`, and log in as `ada` for `GET /audit?claim_id=CLM-2026-1012`. Or use the workbench (step 3e).
+
+### 3e. Start the workbench (Day 3)
+
+With the orchestrator running (`DEV_LOGIN=true`), in a fifth terminal:
+
+```powershell
+uv run streamlit run workbench/app.py   # http://localhost:8501
+```
+
+Sign in as a demo user. The workbench calls the orchestrator from its server, so your browser never holds the token. Refreshing the page signs you out; so do 30 minutes after sign-in and 15 minutes without activity. See [workbench/README.md](workbench/README.md).
 
 ### 3b. Check the LLM (Day 2)
 

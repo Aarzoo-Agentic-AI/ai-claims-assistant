@@ -26,6 +26,7 @@ os.environ["AUDIT_DB"] = os.path.join(tempfile.mkdtemp(prefix="audit-tests-"), "
 import requests  # noqa: E402
 
 import orchestrator  # noqa: E402,F401
+import workbench  # noqa: E402,F401  (same folder/package name as orchestrator: see 1.)
 
 _blocked: list[str] = []
 _original_request = requests.Session.request

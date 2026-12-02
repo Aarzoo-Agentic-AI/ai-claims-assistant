@@ -3,6 +3,7 @@
     uv run uvicorn orchestrator.main:app --port 8000      # Swagger: http://localhost:8000/docs
 
     POST /auth/login                  dev only: a JWT for a fixed demo user (never a chosen role)
+    GET  /auth/demo-users             dev only: the users login accepts (the workbench's login page)
     GET  /claims                      work queue (claims-api, with the caller's token)
     GET  /claims/{claim_id}           claim detail; adjusters also get the member's contact details
     POST /agent/run/{claim_id}        start an AI review in the background → 202 {thread_id}
@@ -19,8 +20,9 @@
   one per claim): a review takes minutes on Groq, longer than a browser waits.
 - Errors are a short code and a safe message; downstream refusals keep their
   status (403/409) and reason, anything else is 502/503 with no internals.
-- CORS for http://localhost:3000 only; the token travels in the Authorization
-  header, never a cookie. Every response is `Cache-Control: no-store`.
+- No CORS: the workbench (Streamlit) calls this API from its server, so no
+  browser origin is allowed. The token travels in the Authorization header,
+  never a cookie. Every response is `Cache-Control: no-store`.
 
 POC: dev login with demo users and no password. Production: the identity
 provider (OIDC) issues tokens; this API only verifies them.
@@ -77,7 +79,7 @@ class ApiSettings:
     jwt_secret: str | None = None  # None: $JWT_SECRET
     dev_login: bool = False
     token_ttl_minutes: int = 30
-    cors_origins: tuple[str, ...] = ("http://localhost:3000",)
+    cors_origins: tuple[str, ...] = ()  # browser origins allowed to call the API; none (server-side workbench)
     max_concurrent_reviews: int = 2
     max_pending_reviews: int = 10  # queued + running
 
@@ -101,6 +103,11 @@ class LoginIn(_Strict):
     username: str = Field(min_length=1, max_length=50, examples=["alice"],
                           description="A demo user: alice or bob (adjuster), sam (senior_adjuster), "
                                       "carol (clinical_reviewer), ada (auditor)")
+
+
+class DemoUser(_Strict):
+    user: str
+    role: str
 
 
 class LoginOut(_Strict):
@@ -242,13 +249,14 @@ def create_app(
         lifespan=lifespan,
     )
     s_cors = (settings or ApiSettings()).cors_origins
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=list(s_cors),
-        allow_methods=["GET", "POST"],
-        allow_headers=["Authorization", "Content-Type"],
-        allow_credentials=False,
-    )
+    if s_cors:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(s_cors),
+            allow_methods=["GET", "POST"],
+            allow_headers=["Authorization", "Content-Type"],
+            allow_credentials=False,
+        )
 
     @app.middleware("http")
     async def no_store(request: Request, call_next):
@@ -302,6 +310,14 @@ def create_app(
     @app.get("/health", tags=["ops"])
     def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.get("/auth/demo-users", response_model=list[DemoUser], tags=["auth (dev only)"])
+    def demo_users(request: Request) -> list[DemoUser]:
+        """**Development only** (`DEV_LOGIN=true`): the users `POST /auth/login` accepts, for the workbench's
+        login page. 404 when dev login is off (sign-in then belongs to the identity provider)."""
+        if not request.app.state.settings.dev_login:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Not Found")
+        return [DemoUser(user=u, role=r) for u, r in DEMO_USERS.items()]
 
     @app.post("/auth/login", response_model=LoginOut, tags=["auth (dev only)"])
     def login(request: Request, body: LoginIn = Body(...)) -> LoginOut:

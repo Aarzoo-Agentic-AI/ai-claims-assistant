@@ -7,11 +7,6 @@ __pycache__/
 .mypy_cache/
 *.egg-info/
 
-# Node / Next.js
-node_modules/
-.next/
-out/
-
 # Secrets
 .env
 .env.*

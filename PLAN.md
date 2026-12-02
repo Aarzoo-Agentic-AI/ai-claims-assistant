@@ -4,7 +4,7 @@ A human-in-the-loop AI agent that helps adjusters review healthcare claims. It g
 
 - **Timebox:** 2–3 days, local only
 - **Data:** synthetic only, never real PHI
-- **Status:** Day 1 done (Steps 1.1–1.7, checkpoint passed). Day 2 done (Steps 2.1–2.8; the checkpoint flow verified with a scripted LLM, a live Groq run still to do). Next: Step 3.1 (Next.js scaffold)
+- **Status:** Day 1 done (Steps 1.1–1.7, checkpoint passed). Day 2 done (Steps 2.1–2.8; the checkpoint flow verified with a scripted LLM, a live Groq run still to do). Day 3: Step 3.1 done (UI moved from Next.js to Streamlit). Next: Step 3.2 (claim queue)
 
 ---
 
@@ -30,7 +30,7 @@ The POC is done when an adjuster can open a claim in the workbench, click **Anal
 | Agent framework | LangGraph (Python) |
 | LLM | Groq for the POC (`openai/gpt-oss-120b`; Llama 3.3 70B was retired on Groq); switchable to OpenAI (production default) or Claude (`claude-sonnet-5-5`) through `LLM_PROVIDER` / `LLM_MODEL` |
 | APIs | FastAPI |
-| UI | Next.js (App Router) + Tailwind |
+| UI | Streamlit (Python; runs on the server, calls the orchestrator from there, so the browser never holds the token) |
 | Vector DB | ChromaDB, persisted locally |
 | Embeddings | Local `all-MiniLM-L6-v2` via Chroma's ONNX runtime (no PyTorch; model checked by SHA-256, cached in `~/.cache/chroma`) |
 | Data stores | SQLite (mock data, checkpoints, audit log) |
@@ -50,7 +50,7 @@ ai-claims-assistant/
 │  ├─ customer-api/      # Mock Customer API: members, eligibility       FastAPI :8002
 │  └─ policy-rag/        # Policy ingestion + search over ChromaDB       FastAPI :8003
 ├─ orchestrator/         # LangGraph agent, tools, HITL, gateway API     FastAPI :8000
-├─ workbench/            # Next.js adjuster UI                           :3000
+├─ workbench/            # Streamlit adjuster UI                         :8501
 ├─ shared/
 │  ├─ sanitization/      # PII/PHI detection + redaction (pattern-based POC)
 │  ├─ tokenization/      # Token vault: deterministic, encrypted, audited detokenize
@@ -388,7 +388,7 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
   - `POST /agent/{thread_id}/resume`: `{action, reason}` (no reviewer field: the token is the reviewer) → `resume_review` with the caller's token. Refusals keep their meaning: 403 (e.g. "a senior adjuster must decide", review still waiting), 409 (already decided, or still running), 404, 422
   - `GET /audit?claim_id=`: auditor role only; the claim's rows and `verify_chain()`; each read writes an `audit_read` row (fail closed)
 - [x] `guardrails/rbac.py`: one permission → roles table (`claims:read`, `claims:pii`, `agent:run`, `agent:status`, `agent:decide`, `audit:read`), checked on every route; `claims_agent` holds none. The services keep their own checks
-- [x] CORS allowed for `localhost:3000` only (GET/POST, `Authorization` and `Content-Type`, no credentials: the token is a header, never a cookie). Every response `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`
+- [x] CORS allowed for `localhost:3000` only (GET/POST, `Authorization` and `Content-Type`, no credentials: the token is a header, never a cookie); removed in Step 3.1, since the Streamlit workbench calls the API from its server. Every response `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`
 - [x] Errors: downstream 4xx keep their status and reason; anything else is 502/503 with the service name only. Failed reviews give a code, never the exception text
 - [x] Small changes: `start_review(thread_id=)`; `ServiceClients.as_user()` (any service, caller's token)
 - [x] Tests: `orchestrator/tests/test_api.py` (33: demo logins, no chosen role, `DEV_LOGIN` off, role grid for every route × role + no/bad token, claim view with and without PII, the whole flow, high-dollar refusal then senior, invalid decisions, one review per claim, 429, unaudited review fails safely, CORS, no internals in errors); `shared/guardrails/tests/test_rbac.py` (8)
@@ -400,18 +400,28 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 
 ### Day 3: Workbench UI, evals, docs
 
-#### Step 3.1 — Next.js scaffold (30 min)
-- [ ] `npx create-next-app workbench` (TypeScript, Tailwind, App Router)
-- [ ] `lib/api.ts` client for the orchestrator, with the JWT kept in memory
-- [ ] A login page with a role picker
-- **Done when:** you can log in and the token is sent on API calls.
+#### Step 3.1 — Streamlit scaffold (30 min) ✅
+UI changed from Next.js to **Streamlit** (one language and one toolchain with the rest of the repo; no Node). Streamlit runs on the server, so the orchestrator is called from Python and **the token never reaches the browser** (the backend-for-frontend pattern recommended for production).
+- [x] `workbench/` is a uv workspace member (`streamlit` 1.68, `httpx`, `guardrails`); `uv run streamlit run workbench/app.py` on :8501. Its only setting is `ORCHESTRATOR_URL`; it holds no secrets
+- [x] `workbench/api.py`, the orchestrator client:
+  - `Authorization: Bearer` on every call but health, demo users and login; no call at all without a session; a new HTTP client per call, so no cookies are kept; `Cache-Control: no-store`; bodies never logged
+  - `ApiError(status, detail)` keeps the API's own message, including structured refusals (`{outcome, detail}` → "a senior adjuster must decide"); status 0 = not reachable
+  - A 401 on an authenticated call ends the session
+- [x] `workbench/session.py`: the session lives in Streamlit's **server-side** session state only (never a cookie, browser storage, the URL or the page), so a refresh means signing in again. Automatic sign-out (HIPAA §164.312(a)(2)(iii)): at token expiry (30 min), after 15 min without interaction, on any 401; a 30-second timer (`st.fragment(run_every=30)`, not counted as activity) ends idle sessions without a click; the login page says why
+- [x] Login page: one card per **demo user** (user, role, what the role may do), from the orchestrator route `GET /auth/demo-users` (`DEV_LOGIN` only, 404 otherwise → "Sign-in is managed by your identity provider"). You pick a user, never a role; the role comes from the login answer
+- [x] App shell (`st.navigation`): a permanent "Synthetic data only" banner; a sidebar with user, role and Sign out; signed out → Sign in only; signed in → Claims, plus Audit for auditors (from `guardrails.rbac`; convenience only, the API enforces access). Claims is a placeholder that shows the queue count (Step 3.2 builds the table); Audit is a placeholder (Step 3.5)
+- [x] Safety rules for pages: API and claim text shown through `plain()` (markdown escaped: no links, formatting or `:directives:`), never `unsafe_allow_html`; never `st.cache_data`/`st.cache_resource` for API data (Streamlit's caches are shared by all users)
+- [x] `.streamlit/config.toml` (read from the app's folder): `localhost` only, headless, usage stats off, `showErrorDetails = "none"`, toolbar `viewer`, XSRF and CORS protection on, no uploads, no static serving. POC compromise: Streamlit can't set CSP, `frame-ancestors` or HSTS; production puts a reverse proxy with TLS and those headers in front
+- [x] Orchestrator: **CORS removed** (`cors_origins` now empty by default), since no browser calls the API; `GET /auth/demo-users` added for the login page
+- [x] Tests (`uv run pytest workbench`, 23): <br>• client (11): bearer on authenticated calls only, no call without a session, 401 → sign out (not for login), refusal messages, unreachable, no cookies kept, sign-in takes the role from the API, token not in `repr`, expiry and idle (the timer is not activity) <br>• app with Streamlit's `AppTest` against a fake orchestrator (12): login page lists users and calls nothing with a token, IdP message, API unreachable, sign in → queue call with the token, token never on the page, sign out, 401 → login, idle and expiry, Audit registered for auditors only, a new session has no token, text escaping <br>Orchestrator: `GET /auth/demo-users` (+1), CORS test now checks no browser origin is allowed. `pip-audit` on the workbench's dependencies: no known vulnerabilities
+- **Done when:** you can log in and the token is sent on API calls. ✅ `test_after_sign_in_the_queue_call_carries_the_token` (AppTest: sign in as sam → `GET /claims` with `Bearer <sam's token>` → "2 claims"). Also checked live: claims-api on a copy of the DB and the real orchestrator (throwaway keys) → the workbench client got 5 demo users, carol's queue (49 claims) with her token, a tampered token → 401 and signed out; the Streamlit server served the app on `localhost` with no usage-stats notice; the orchestrator sends no CORS headers. A click-through in a real browser is yours to do (see the workbench README)
 
 #### Step 3.2 — Claim queue (45 min)
-- [ ] `/claims` table: ID, member (masked), amount, date, status, with a status filter
+- [ ] Claims page: a table with ID, member (masked), amount, date, status, and a status filter
 - **Done when:** the seeded claims appear in the table.
 
 #### Step 3.3 — Claim review page (90 min)
-- [ ] `/claims/[id]` has three columns:
+- [ ] A claim review page (opened from the queue) has three columns:
   - **Claim details**
   - **Evidence** (tool results, policy quotes)
   - **Recommendation card** (decision, confidence badge, rationale, citations, checks, risk flags)
@@ -425,7 +435,7 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 - **Done when:** a decision updates the claim status and appears in the audit view.
 
 #### Step 3.5 — Audit view (30 min)
-- [ ] `/audit` (auditor role) shows the timeline for each claim and the chain verification status
+- [ ] The Audit page (auditor role) shows the timeline for each claim and the chain verification status
 - **Done when:** the auditor sees the full trail and an adjuster gets a 403.
 
 #### Step 3.6 — Evals in LangSmith (60 min)
@@ -468,6 +478,7 @@ Each step should take 15–60 minutes and ends with a **Done when** check. Do th
 | Purpose of use + fail-closed audit on PII reads | customer-api `/pii` | HIPAA §164.502(b), §164.312(b), NIST AU-2 |
 | Audit trail (hash chain) | `shared/guardrails/audit.py`: one append-only SQLite table for all services and the orchestrator; HMAC-SHA256 chain with a key kept outside the database; UPDATE/DELETE refused by triggers; `verify_chain()`; fail closed; analysis and every decision attempt recorded with tools, PHI field names, model, prompt version and LangSmith run; never PII values | HIPAA §164.312(b) audit controls, §164.312(c)(1) integrity, NIST AU-2/AU-3/AU-9/AU-10 |
 | Human approval required | LangGraph `interrupt()` (`human_review`), then `apply_decision` with the reviewer's own JWT; claims-api status PATCH accepts only human reviewer roles (never `claims_agent`), senior adjuster over $10,000, allowed transitions only; a refusal pauses again; agreement or override recorded | NIST AI RMF (Manage), state AI-in-insurance laws |
+| Workbench sessions | Token kept in Streamlit's server-side session state, never in the browser; sign-out at expiry, after 15 min idle and on any 401; API and claim text escaped (`plain()`), no HTML; no shared caches of API data; localhost only, no telemetry, no error details in the browser (production: reverse proxy with TLS, CSP, anti-framing) | HIPAA §164.312(a)(2)(iii) automatic logoff, §164.312(d), §164.312(e), NIST AC-11, AC-12, OWASP A03 (injection/XSS) |
 | Reviewer credentials and PHI in checkpoints | Token passed as an object (never copied into checkpoint metadata), reviewer identity from the token only; reason redacted before it is checkpointed; checkpoints hold tokens, not raw identifiers; file git-ignored (production: encrypted DB, retention purge) | HIPAA §164.312(a)(2)(iv), §164.312(d), minimum necessary, NIST IA-2, SC-28 |
 | Untrusted claim notes | PII tokenized and injection scanned at intake (claims-api seed); `notes_flags` on every claim | OWASP LLM01/LLM02, HIPAA minimum necessary |
 | PII blocked at the LLM boundary | `PiiGuard` on every chat-model call (fail closed) | HIPAA minimum necessary, OWASP LLM02, vendor risk (no BAA with Groq) |
@@ -526,5 +537,5 @@ uv run uvicorn customer_api.main:app --port 8002 --reload
 uv run uvicorn policy_rag.main:app   --port 8003 --reload
 uv run uvicorn orchestrator.main:app --port 8000 --reload
 
-cd workbench; npm install; npm run dev   # http://localhost:3000
+uv run streamlit run workbench/app.py   # workbench: http://localhost:8501
 ```
