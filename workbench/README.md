@@ -10,10 +10,10 @@ The adjuster UI, built with Streamlit, on port 8501. It talks only to the orches
 | `workbench/roles.py` | ✅ 3.1 | role labels and what each role may do; page visibility from `guardrails.rbac` |
 | `workbench/ui.py` | ✅ 3.1 | `plain()` (API and claim text shown as written), error display |
 | `workbench/queue.py` | ✅ 3.2 | the queue's rules: masked member, flags, order, reuse within the session |
-| `workbench/review.py` | ✅ 3.3 | the review page's rules: open claim, review kept in the session, polling, labels |
+| `workbench/review.py` | ✅ 3.3–3.4 | the review page's rules: open claim, review kept in the session, polling, labels; who may decide, agree/override, form checks, refusal messages |
 | `views/login.py` | ✅ 3.1 | sign in as a demo user |
 | `views/claims.py` | ✅ 3.2 | the work queue: table, status filter, Open claim (3.3) |
-| `views/review.py` | ✅ 3.3 | claim details, evidence, AI recommendation; Analyze |
+| `views/review.py` | ✅ 3.3–3.4 | claim details, evidence, AI recommendation; Analyze; the decision form |
 | `views/audit.py` | 3.1 placeholder → 3.5 | the audit trail (auditor only) |
 | `.streamlit/config.toml` | ✅ 3.1 | server settings (see below) |
 
@@ -28,7 +28,7 @@ uv run streamlit run workbench/app.py      # http://localhost:8501
 It needs the orchestrator API (`uv run uvicorn orchestrator.main:app --port 8000`) with `DEV_LOGIN=true`, and the three services behind it (see the root README). If the orchestrator is not on `http://localhost:8000`, set `ORCHESTRATOR_URL` in the shell before starting. The workbench reads no other setting and **holds no secrets**: no `JWT_SECRET`, `AUDIT_KEY` or LLM key.
 
 ```powershell
-uv run pytest workbench          # 49 tests, headless (Streamlit's AppTest), no API needed
+uv run pytest workbench          # 63 tests, headless (Streamlit's AppTest), no API needed
 ```
 
 ## Sign-in and the session
@@ -54,7 +54,19 @@ Select a row in the queue, then **Open claim**. Three columns, left to right (to
 - **Evidence:** the tools the agent called (failures shown) and every policy passage it retrieved; the ones it cites are marked "cited".
 - **AI recommendation:** "AI recommendation. Final decision is yours.", the decision, a confidence badge (High ≥ 0.85, Medium, Low < 0.7), why it was escalated by the system or changed by a rule, the rationale, the checks, risk flags, missing information, and the **citations**: open one to see the quoted line and the full passage.
 
-**Analyze** (adjusters only) starts an AI review; the page shows "Analyzing…" with the elapsed time and checks every 5 seconds (1 to 4 minutes on Groq). You can leave the page and come back: the claim's latest review is found again, even after the orchestrator restarts. While a review waits for a decision there's no second Analyze; the decision buttons come in Step 3.4.
+**Analyze** (adjusters only) starts an AI review; the page shows "Analyzing…" with the elapsed time and checks every 5 seconds (1 to 4 minutes on Groq). You can leave the page and come back: the claim's latest review is found again, even after the orchestrator restarts. While a review waits for a decision there's no second Analyze.
+
+## The decision
+
+Below the recommendation, while the review waits for a decision. **Your decision changes the claim. The AI never does.**
+
+- **Three actions:** Approve claim, Deny claim, Pend: request information. "Override" isn't a separate button: choosing anything other than the AI's recommendation is an override, and the form says so before you submit ("Agrees with the AI (Deny)" or "Overrides the AI recommendation (Deny)"). When the AI escalated, it says "The AI escalated: this is your judgment".
+- **A reason is required** for every decision (3 to 1,000 characters), and so is the checkbox "I reviewed the claim and the evidence". The submit button names the action and the claim ("Deny CLM-2026-1012"). Nothing is sent until all three are there.
+- **Only `{action, reason}` is sent** to `POST /agent/{thread_id}/resume`. The reviewer is your login token's subject, never a field. Don't put personal details in the reason; the server removes them anyway (it is stored redacted).
+- **Who sees the form:** adjusters and senior adjusters. Clinical reviewers and auditors see it read-only. On a high-dollar claim an adjuster sees it **disabled** with "A senior adjuster must decide this claim"; that is a convenience only, since claims-api refuses anyway.
+- **After a decision:** "Decision recorded: Denied by alice on … UTC", agree or override, and the stored reason. The claim and the queue are read again, so the new status shows; **Analyze again** is offered.
+- **Refusals leave the claim unchanged:** 403 shows the API's reason and keeps the form filled in; 409 (someone else decided first) reloads the page and shows their decision; 422 and 503 say nothing was decided; 401 signs you out. A refused attempt shows as "Last decision attempt refused" to the next reviewer.
+- **Double submit:** after a decision the page reads the review again, so a second click finds it decided and sends nothing; the orchestrator refuses a second decision anyway (409). Streamlit can't grey out a button while a click is being handled.
 
 ## Safety rules for pages
 
@@ -81,4 +93,5 @@ Streamlit reads this file from the app's folder, wherever you start it.
 | Sign-in | Demo users, no password | The identity provider (OIDC, MFA), e.g. Streamlit's `st.login`; the orchestrator verifies the IdP's tokens |
 | Transport and headers | `http://localhost:8501` | A reverse proxy with TLS and HSTS, CSP, `frame-ancestors 'none'`, `nosniff`, `Referrer-Policy: no-referrer`; WebSockets over TLS |
 | Session | 30-minute token, 15-minute idle | IdP session policy, re-authentication for decisions, central session revocation |
+| Decisions | Reason and a confirmation checkbox | Step-up authentication (re-enter credentials or MFA) before a decision; a second reviewer for overrides above a set amount |
 | Scale | One server process | Sticky sessions (Streamlit sessions live in one process), or a front end that keeps no session state |

@@ -1,4 +1,4 @@
-"""The Streamlit app, run headless with AppTest against a fake orchestrator (Steps 3.1–3.3)."""
+"""The Streamlit app, run headless with AppTest against a fake orchestrator (Steps 3.1–3.4)."""
 
 import json
 from pathlib import Path
@@ -63,6 +63,14 @@ CONTACT = {"member_token": "MBR-0a1b2c3d4e5f", "first_name": "Dana", "last_name"
            "phone": "555-0100", "email": "dana@example.test"}
 
 
+def waiting(cid: str, base: dict, review: dict) -> dict:
+    """A review paused for a decision, as GET /agent/{thread_id} returns it."""
+    high = base.get("high_dollar")
+    return {**review, "claim_id": cid, "review": {
+        "claim_id": cid, "actions": ["APPROVE", "DENY", "PEND"], "high_dollar": high,
+        "decider_roles": ["senior_adjuster"] if high else ["adjuster", "senior_adjuster"], "last_refusal": None}}
+
+
 class Orchestrator:
     """Records every request; answers like the real API (dev login on)."""
 
@@ -81,6 +89,8 @@ class Orchestrator:
                                           {"tool": "getCustomer", "outcome": "upstream_error"},
                                           {"tool": "generateRecommendation", "outcome": "ok"}]}
         self.run_status = 202
+        self.resume_status = 200  # or a refusal: 403, 409, 422, 503, 401
+        self.decisions: list[dict] = []  # bodies sent to /resume
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
         self.calls.append(req)
@@ -127,10 +137,54 @@ class Orchestrator:
                     self.polls_left -= 1
                     r = {**r, "status": "running"}
                 else:
-                    r = {**r, **self.finish, "claim_id": cid}
+                    r = waiting(cid, self.claim(cid), {**r, **self.finish})
                 self.reviews[cid] = r
             return httpx.Response(200, json=r)
+        if parts[0] == "agent" and parts[2:] == ["resume"]:
+            return self.resume(parts[1], role, req)
         return httpx.Response(404, json={"detail": "Not Found"})
+
+    def claim(self, cid: str) -> dict:
+        return next(c for c in self.claims if c["claim_id"] == cid)
+
+    def resume(self, thread_id: str, role: str | None, req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        self.decisions.append(body)
+        user = next(u["user"] for u in USERS if ROLE_OF.get(req.headers.get("Authorization")) == u["role"])
+        if role not in ("adjuster", "senior_adjuster"):
+            return httpx.Response(403, json={"detail": "requires one of: adjuster, senior_adjuster"})
+        cid, r = next((c, r) for c, r in self.reviews.items() if r["thread_id"] == thread_id)
+        refusals = {403: ("forbidden", "high-dollar claim: a senior adjuster must decide"),
+                    409: ("not_awaiting_decision", "the review is not waiting for a decision"),
+                    422: ("invalid_decision", "invalid or missing: reason"),
+                    503: ("service_unavailable", "audit unavailable"),
+                    401: ("unauthorized", "the login token is invalid or expired")}
+        status = self.resume_status
+        if status == 200 and role not in r["review"]["decider_roles"]:
+            status = 403
+        if status == 200 and r["status"] != "awaiting_decision":
+            status = 409
+        if status != 200:
+            outcome, detail = refusals[status]
+            if status == 409 and r["status"] == "awaiting_decision":  # someone else decided first
+                self.decide(cid, "bob", "APPROVE", "Prior authorization found by phone.")
+            return httpx.Response(status, json={"detail": {"outcome": outcome, "detail": detail,
+                                                           "awaiting_decision": status != 409}})
+        d = self.decide(cid, user, body["action"], body["reason"])
+        return httpx.Response(200, json={"thread_id": thread_id, "claim_id": cid, "decision": d})
+
+    def decide(self, cid: str, user: str, action: str, reason: str) -> dict:
+        to = {"APPROVE": "APPROVED", "DENY": "DENIED", "PEND": "PENDED"}[action]
+        r = self.reviews[cid]
+        ai = {"APPROVE": "APPROVE", "DENY": "DENY", "PEND_FOR_INFO": "PEND"}.get(r["recommendation"]["recommendation"])
+        d = {"claim_id": cid, "action": action, "status": to, "from_status": self.claim(cid)["status"],
+             "decided_by": user, "reason": reason, "recommendation_id": r["recommendation"]["recommendation_id"],
+             "agent_recommendation": r["recommendation"]["recommendation"],
+             "agrees_with_agent": (ai == action) if ai else None, "decided_at": "2026-12-02T22:14:05+00:00",
+             "outcome": "changed"}
+        self.reviews[cid] = {**r, "status": "decided", "decision": d, "review": None}
+        self.claims = [{**c, "status": to} if c["claim_id"] == cid else c for c in self.claims]
+        return d
 
     def paths(self) -> list[str]:
         return [f"{r.method} {r.url.path}" for r in self.calls]
@@ -423,7 +477,7 @@ def test_analyze_then_the_recommendation_with_clickable_citations(orch, now):
     inside = " ".join(m.value for m in citation.markdown)
     assert plain("MRI of any joint requires prior authorization") in inside  # the quote
     assert plain(PASSAGE["text"]) in inside  # and the full passage it came from
-    assert "Waiting for a decision. The decision buttons come in Step 3.4." in page
+    assert "Your decision" in page and at.button_group(key="decision_action")  # Step 3.4: the decision form
     assert "upstream\\_error" in page  # a failed tool call is shown
     assert not [b for b in at.button if b.key == "analyze"]  # waiting for a decision: no second run
 
@@ -482,4 +536,140 @@ def test_sign_out_clears_the_open_claim(orch):
     at = open_claim(sign_in(start(), "alice"))
     at = at.button(key="sign_out").click().run()
     for key in ("selected_claim", "claim", "review"):
+        assert key not in at.session_state
+
+
+# ------------------------------------------------------------ the decision (Step 3.4)
+
+HIGH_THREAD = "1f0e0d0c-0b0a-4908-8706-050403020101"
+
+
+def paused(orch, cid: str = "CLM-2026-1001", rec: dict = REC, thread: str = THREAD) -> None:
+    """A review of the claim already waiting for a decision (as after Analyze)."""
+    orch.reviews[cid] = waiting(cid, orch.claim(cid), {
+        "thread_id": thread, "status": "awaiting_decision", "started_by": "alice",
+        "started_at": "2026-12-01T10:00:00+00:00", **orch.finish, "recommendation": {**rec, "claim_id": cid}})
+
+
+def fill(at: AppTest, action: str | None = "DENY", reason: str = "No prior authorization on file.",
+         confirm: bool = True) -> AppTest:
+    if action:
+        at = at.button_group(key="decision_action").set_value(action).run()
+    at.text_area(key="decision_reason").input(reason)
+    at.checkbox(key="decision_confirm").set_value(confirm)
+    return at
+
+
+def resumes(orch) -> list[str]:
+    return [p for p in orch.paths() if p.endswith("/resume")]
+
+
+def test_deciding_changes_the_claim_and_shows_who_decided(orch):
+    """Step 3.4 Done-when: a decision updates the claim status (the audit side is checked live and in the orchestrator)."""
+    paused(orch)
+    at = open_claim(sign_in(start(), "alice"))
+    assert at.button(key="decide").disabled and at.button(key="decide").label == "Decide CLM-2026-1001"
+    assert plain("The AI recommends: Deny.") in texts(at)
+    at = at.button_group(key="decision_action").set_value("APPROVE").run()
+    assert plain("Overrides the AI recommendation (Deny).") in texts(at)
+    at = fill(at, "DENY")
+    assert plain("Agrees with the AI (Deny).") in texts(at)
+    assert at.button(key="decide").label == "Deny CLM-2026-1001"
+
+    at = at.button(key="decide").click().run()
+    assert not at.exception
+    assert orch.decisions == [{"action": "DENY", "reason": "No prior authorization on file."}]  # nothing else sent
+    assert resumes(orch) == [f"POST /agent/{THREAD}/resume"]
+    page = all_text(at)
+    assert "**Decision recorded:** " + plain("Denied by alice on 2026-12-02 22:14 UTC. Agrees with the AI (Deny).") in page
+    assert "**Status:** Denied" in page  # the claim was read again
+    assert "No prior authorization on file." in [c.value for c in at.code]  # the reason, as written
+    assert not [w for w in at.button_group if w.key == "decision_action"]  # decided: no form
+    assert [b for b in at.button if b.key == "analyze"][0].label == "Analyze again"
+    assert "queue" not in at.session_state  # the queue is read again next time
+    at = at.button(key="back_to_queue").click().run()
+    assert "CLM-2026-1001" not in list(table(at)["Claim ID"])  # no longer Submitted
+
+
+def test_nothing_is_sent_without_an_action_a_reason_and_the_confirmation(orch):
+    paused(orch)
+    at = open_claim(sign_in(start(), "alice"))
+    at = fill(at, "PEND", reason="  ", confirm=True).button(key="decide").click().run()
+    assert "Give a reason (at least 3 characters)." in [e.value for e in at.error]
+    at = fill(at, None, reason="Need the operative report.", confirm=False).button(key="decide").click().run()
+    assert "Confirm that you reviewed the claim and the evidence." in [e.value for e in at.error]
+    assert orch.decisions == [] and at.text_area(key="decision_reason").value == "Need the operative report."
+    at.checkbox(key="decision_confirm").check()
+    at = at.button(key="decide").click().run()
+    assert orch.decisions == [{"action": "PEND", "reason": "Need the operative report."}]
+    assert "Pended by alice" in all_text(at)
+
+
+def test_only_adjusters_and_seniors_can_decide(orch):
+    paused(orch)
+    for user in ("carol", "ada"):
+        at = open_claim(sign_in(start(), user))
+        assert "Read-only: your role can't decide claims." in texts(at)
+        assert not [w for w in at.button_group if w.key == "decision_action"]
+        assert not [b for b in at.button if b.key == "decide"]
+    assert orch.decisions == []
+
+
+def test_a_high_dollar_claim_needs_a_senior_adjuster(orch):
+    paused(orch, "CLM-2026-1003", thread=HIGH_THREAD)
+    alice = open_claim(sign_in(start(), "alice"), "CLM-2026-1003")
+    assert "A senior adjuster must decide this claim (high dollar)." in texts(alice)
+    assert alice.button_group(key="decision_action").disabled and alice.button(key="decide").disabled
+    assert alice.text_area(key="decision_reason").disabled and alice.checkbox(key="decision_confirm").disabled
+
+    sam = open_claim(sign_in(start(), "sam"), "CLM-2026-1003")
+    assert not sam.button_group(key="decision_action").disabled
+    sam = fill(sam, "APPROVE", "PA 4471 confirmed with the provider.").button(key="decide").click().run()
+    assert plain("Overrides the AI recommendation (Deny)") in all_text(sam) and "Approved by sam" in all_text(sam)
+
+
+def test_a_refused_decision_keeps_the_form_and_says_why(orch):
+    paused(orch)
+    at = open_claim(sign_in(start(), "alice"))
+    orch.resume_status = 403
+    at = fill(at).button(key="decide").click().run()
+    assert plain("Refused: high-dollar claim: a senior adjuster must decide. The claim was not changed and still "
+                 "waits for a decision.") in [e.value for e in at.error]
+    assert at.text_area(key="decision_reason").value == "No prior authorization on file."  # kept
+    assert at.button_group(key="decision_action").value == "DENY"
+
+    orch.resume_status = 503
+    at = at.button(key="decide").click().run()
+    assert plain("Nothing was decided: audit unavailable. Try again later.") in [e.value for e in at.error]
+    assert "**Status:** Submitted" in all_text(at)
+
+
+def test_someone_else_deciding_first_shows_their_decision(orch):
+    paused(orch)
+    at = open_claim(sign_in(start(), "alice"))
+    orch.resume_status = 409  # bob decides just before alice
+    at = fill(at).button(key="decide").click().run()
+    page = all_text(at)
+    assert "Someone may have decided it already" in page
+    assert "Approved by bob" in page and "**Status:** Approved" in page
+    assert not [w for w in at.button_group if w.key == "decision_action"]
+    at.run()
+    assert "Someone may have decided it already" not in all_text(at)  # shown once
+
+
+def test_an_escalated_recommendation_is_your_judgment(orch):
+    paused(orch, rec={**REC, "recommendation": "ESCALATE", "rules_applied": ["prompt_injection"]})
+    at = open_claim(sign_in(start(), "alice"))
+    assert plain("The AI escalated: this is your judgment.") in texts(at)
+    at = fill(at, "APPROVE", "Notes ignored; claim checks out.").button(key="decide").click().run()
+    assert "The AI had escalated: this was the reviewer's judgment" in all_text(at).replace("\\", "")
+
+
+def test_a_401_on_deciding_signs_out(orch):
+    paused(orch)
+    at = open_claim(sign_in(start(), "alice"))
+    orch.resume_status = 401
+    at = fill(at).button(key="decide").click().run()
+    assert at.title[0].value == "Sign in" and "no longer valid" in texts(at)
+    for key in ("selected_claim", "claim", "review", "decision_reason", "review_notice"):
         assert key not in at.session_state

@@ -1,4 +1,5 @@
-"""Claim review (Step 3.3): claim details, the evidence the agent saw, then its recommendation.
+"""Claim review (Steps 3.3–3.4): claim details, the evidence the agent saw, its recommendation,
+then the human decision.
 
 Left to right (top to bottom on a narrow screen): the evidence always comes before the verdict.
 All claim, evidence and AI text is untrusted and shown through plain() or st.code.
@@ -37,6 +38,60 @@ except ApiError as e:
 
 def field(label: str, value: object) -> None:
     st.markdown(f"**{label}:** {plain(value) if value not in (None, '', []) else '—'}")
+
+
+def decision_form(data: dict, rec: dict | None) -> None:
+    """The human decision (Step 3.4): action, reason, confirmation. Only {action, reason} is sent;
+    the reviewer is the token's subject, and claims-api decides whether this person may."""
+    refusal = data.get("last_refusal")
+    with st.container(border=True, key="decision"):
+        st.markdown("#### Your decision")
+        st.caption("Your decision changes the claim. The AI never does.")
+        if refusal:
+            st.warning(plain(f"Last decision attempt refused: {refusal.get('detail')}"), icon=":material/block:")
+
+        show, blocked = rv.may_decide(ws.current(state).role, data)
+        if not show:
+            st.info("Waiting for a decision. Read-only: your role can't decide claims.", icon=":material/visibility:")
+            return
+        if blocked:
+            st.warning(blocked, icon=":material/lock:")
+        off = blocked is not None
+
+        # Outside the form, so the agree / override line follows the choice before you submit.
+        action = st.segmented_control("Action", list(rv.ACTIONS), format_func=rv.ACTIONS.get,
+                                      key="decision_action", disabled=off)
+        st.markdown(plain(rv.agreement(rec, action)))
+
+        with st.form("decision_form", border=False, enter_to_submit=False):
+            reason = st.text_area("Reason (required)", max_chars=rv.REASON_MAX, key="decision_reason",
+                                  placeholder=rv.REASON_HINTS[action], disabled=off,
+                                  help="Kept with the claim and shown to auditors. Don't include names, "
+                                       "member IDs or other personal details; the server removes them anyway.")
+            confirmed = st.checkbox("I reviewed the claim and the evidence", key="decision_confirm", disabled=off)
+            verb = rv.ACTIONS[action].split(" ")[0].rstrip(":") if action else "Decide"
+            sent = st.form_submit_button(f"{verb} {data.get('claim_id') or claim_id}", type="primary",
+                                         icon=":material/gavel:", key="decide", disabled=off or action is None)
+
+        if not sent:
+            return
+        problems = rv.form_problems(action, reason, confirmed)
+        if problems:
+            for p in problems:
+                st.error(p, icon=":material/error:")
+            return
+        try:
+            rv.decide(state, api(), data["thread_id"], action, reason)
+        except ApiError as e:
+            if e.status == 401:
+                st.rerun(scope="app")
+            msg = rv.refusal_message(e)
+            if e.status == 409:  # the page's data was dropped: show the message after it is read again
+                state[rv.NOTICE] = {"claim_id": claim_id, "text": msg}
+                st.rerun()
+            st.error(plain(msg), icon=":material/block:")
+            return
+        st.rerun()
 
 
 # ------------------------------------------------------------------ claim details
@@ -131,6 +186,9 @@ with evidence:
 with verdict:
     st.subheader("AI recommendation")
     may_run = can(ws.current(state).role, "agent:run")
+    notice = state.pop(rv.NOTICE, None)
+    if notice and notice.get("claim_id") == claim_id:
+        st.warning(plain(notice["text"]), icon=":material/sync_problem:")
 
     if rv.is_active(data):
 
@@ -224,12 +282,12 @@ with verdict:
         st.caption(plain(f"{rec.get('recommendation_id')} · model {rec.get('model')} · prompt "
                          f"{rec.get('prompt_version')} · {rec.get('created_at')}"))
 
-        if data.get("status") == "awaiting_decision":
-            refusal = data.get("last_refusal")
-            if refusal:
-                st.warning(plain(f"Last decision attempt refused: {refusal.get('detail')}"), icon=":material/block:")
-            st.info("Waiting for a decision. The decision buttons come in Step 3.4.", icon=":material/pending:")
-        elif data.get("status") == "decided":
-            d = data.get("decision") or {}
-            st.success(plain(f"Decided: {str(d.get('status', '')).title()} by {d.get('decided_by')}"
-                             f" ({d.get('decided_at', '')})"), icon=":material/task_alt:")
+    if data and data.get("status") == "decided":
+        d = data.get("decision") or {}
+        st.success("**Decision recorded:** " + plain(rv.decided_summary(d)), icon=":material/task_alt:")
+        if d.get("reason"):
+            st.caption("Reason (personal data removed by the server)")
+            st.code(d["reason"], language=None, wrap_lines=True)
+
+    if data and data.get("status") == "awaiting_decision":
+        decision_form(data, rec)

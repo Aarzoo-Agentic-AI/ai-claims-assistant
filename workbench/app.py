@@ -1,4 +1,4 @@
-"""AI Claims Assistant workbench (Steps 3.1–3.3). Streamlit on :8501.
+"""AI Claims Assistant workbench (Steps 3.1–3.4). Streamlit on :8501.
 
     uv run streamlit run workbench/app.py
 

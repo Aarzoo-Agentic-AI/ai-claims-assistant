@@ -113,3 +113,7 @@ class Api:
 
     def get_review(self, thread_id: str) -> dict:
         return self._call("GET", f"/agent/{thread_id}")
+
+    def decide(self, thread_id: str, action: str, reason: str) -> dict:
+        """The human decision (Step 3.4). Only {action, reason}: the reviewer is this token's subject."""
+        return self._call("POST", f"/agent/{thread_id}/resume", json={"action": action, "reason": reason})
