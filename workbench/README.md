@@ -9,8 +9,9 @@ The adjuster UI, built with Streamlit, on port 8501. It talks only to the orches
 | `workbench/session.py` | ✅ 3.1 | the session, in server-side session state only; automatic sign-out at expiry, after 15 minutes idle, and on any 401 |
 | `workbench/roles.py` | ✅ 3.1 | role labels and what each role may do; page visibility from `guardrails.rbac` |
 | `workbench/ui.py` | ✅ 3.1 | `plain()` (API and claim text shown as written), error display |
+| `workbench/queue.py` | ✅ 3.2 | the queue's rules: masked member, flags, order, reuse within the session |
 | `views/login.py` | ✅ 3.1 | sign in as a demo user |
-| `views/claims.py` | 3.1 placeholder → 3.2 | the work queue |
+| `views/claims.py` | ✅ 3.2 | the work queue: table and status filter (opening a claim: Step 3.3) |
 | `views/audit.py` | 3.1 placeholder → 3.5 | the audit trail (auditor only) |
 | `.streamlit/config.toml` | ✅ 3.1 | server settings (see below) |
 
@@ -25,7 +26,7 @@ uv run streamlit run workbench/app.py      # http://localhost:8501
 It needs the orchestrator API (`uv run uvicorn orchestrator.main:app --port 8000`) with `DEV_LOGIN=true`, and the three services behind it (see the root README). If the orchestrator is not on `http://localhost:8000`, set `ORCHESTRATOR_URL` in the shell before starting. The workbench reads no other setting and **holds no secrets**: no `JWT_SECRET`, `AUDIT_KEY` or LLM key.
 
 ```powershell
-uv run pytest workbench          # 23 tests, headless (Streamlit's AppTest), no API needed
+uv run pytest workbench          # 35 tests, headless (Streamlit's AppTest), no API needed
 ```
 
 ## Sign-in and the session
@@ -35,9 +36,18 @@ uv run pytest workbench          # 23 tests, headless (Streamlit's AppTest), no 
 - **Automatic sign-out** (HIPAA §164.312(a)(2)(iii)): when the token expires (30 minutes), after 15 minutes without interaction (a click or input; the app has no keyboard or mouse-move events), and on any 401. A 30-second timer ends an idle session even if nobody clicks, and its checks don't count as activity. The login page says why you were signed out.
 - **Pages by role are a convenience.** Auditors see the Audit page, others don't. The orchestrator checks the token and role on every call, whatever the UI shows.
 
+## The claim queue
+
+- Columns: Claim ID, Member, CPT, Billed, Service date, Received, Status, Flags. Click a header to sort.
+- **Member** is the vault token shortened to its last 6 characters (`MBR-…3f9a1c`). The queue never shows names, notes or diagnoses, for any role.
+- **Flags** come from claims-api: "Senior review" for high-dollar claims, "Notes flagged" when the notes held a prompt-injection attempt.
+- **Status filter:** Submitted by default; the API does the filtering (and claims-api audits each query). Oldest received first. At most 200 rows; a note says when to narrow the filter.
+- The list is reused within your session for up to 60 seconds, so clicking around doesn't fetch (and audit) it again. **Refresh** fetches it now.
+
 ## Safety rules for pages
 
 - **Never cache API data** with `st.cache_data` or `st.cache_resource`. Streamlit's caches are shared by every user of the server, and these responses are PHI scoped to one person's role.
+- **Data kept in the session is cleared on sign-out.** Any sign-out (manual, idle, expiry, 401) deletes everything in the session except the reason, so later pages can keep data there safely.
 - **Show API and claim text with `plain()`**, which escapes markdown, so data can't add links, formatting, `:color[...]` or `:material/...:` directives. `unsafe_allow_html` is never used.
 - No personal data in URLs or logs. Errors show the API's message only; tracebacks stay in the server console.
 

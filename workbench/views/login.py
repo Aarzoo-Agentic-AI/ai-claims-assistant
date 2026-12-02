@@ -30,7 +30,7 @@ for u in users:
         left, right = st.columns([4, 1], vertical_alignment="center")
         left.markdown(f"**{plain(user)}** · {label(role)}")
         left.caption(plain(ROLE_ABILITIES.get(role, "")))
-        if right.button(f"Sign in as {user}", key=f"login-{user}", use_container_width=True):
+        if right.button(f"Sign in as {user}", key=f"login-{user}", width="stretch"):
             try:
                 ws.sign_in(st.session_state, user)
             except ApiError as e:

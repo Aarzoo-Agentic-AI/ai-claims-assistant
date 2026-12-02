@@ -1,4 +1,4 @@
-"""The Streamlit app, run headless with AppTest against a fake orchestrator (Step 3.1)."""
+"""The Streamlit app, run headless with AppTest against a fake orchestrator (Steps 3.1, 3.2)."""
 
 import json
 from pathlib import Path
@@ -9,11 +9,26 @@ from streamlit.testing.v1 import AppTest
 
 from workbench import api as api_mod
 from workbench import session as ws
+from workbench.ui import plain
 
 APP = str(Path(__file__).resolve().parents[1] / "app.py")
 USERS = [{"user": "alice", "role": "adjuster"}, {"user": "sam", "role": "senior_adjuster"},
          {"user": "ada", "role": "auditor"}]
 TOKENS = {u["user"]: f"tok-{u['user']}" for u in USERS}
+
+
+def claim(cid, status, received, billed, member, high=False, flagged=False):
+    return {"claim_id": cid, "member_token": member, "service_date": "2026-02-20", "received_date": received,
+            "cpt_code": "99213", "billed_amount": billed, "status": status, "high_dollar": high,
+            "notes_injection_flagged": flagged}
+
+
+CLAIMS = [
+    claim("CLM-2026-1003", "SUBMITTED", "2026-03-05", 12400.0, "MBR-0a1b2c3d4e5f", high=True),
+    claim("CLM-2026-1002", "SUBMITTED", "2026-03-01", 180.0, "MBR-99887766aabb", flagged=True),
+    claim("CLM-2026-1001", "SUBMITTED", "2026-03-01", 250.5, "MBR-0a1b2c3d4e5f"),
+    claim("CLM-2026-0990", "PAID", "2026-01-10", 95.0, "MBR-1234567890ab"),
+]
 
 
 class Orchestrator:
@@ -24,6 +39,7 @@ class Orchestrator:
         self.dev_login = True
         self.down = False
         self.claims_status = 200
+        self.claims = list(CLAIMS)
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
         self.calls.append(req)
@@ -39,8 +55,10 @@ class Orchestrator:
                                              "expires_in": 1800, "user": user, "role": role})
         if path == "/claims":
             if self.claims_status != 200:
-                return httpx.Response(self.claims_status, json={"detail": "invalid token"})
-            return httpx.Response(200, json=[{"claim_id": "CLM-2026-1001"}, {"claim_id": "CLM-2026-1002"}])
+                detail = "invalid token" if self.claims_status == 401 else "requires one of: adjuster"
+                return httpx.Response(self.claims_status, json={"detail": detail})
+            status = req.url.params.get("status")
+            return httpx.Response(200, json=[c for c in self.claims if status in (None, c["status"])])
         return httpx.Response(404, json={"detail": "Not Found"})
 
     def authorized(self) -> list[str]:
@@ -102,7 +120,7 @@ def test_after_sign_in_the_queue_call_carries_the_token(orch):
     at = sign_in(start(), "sam")
     assert not at.exception
     assert at.title[0].value == "Claims"
-    assert "**2** claims in the queue." in texts(at)
+    assert "Showing 3 claims, oldest received first." in texts(at)
     assert orch.authorized() == ["Bearer tok-sam"]
     assert [m.value for m in at.sidebar.markdown] == ["**sam**  \nSenior adjuster"]
     login = next(r for r in orch.calls if r.url.path == "/auth/login")
@@ -128,9 +146,11 @@ def test_sign_out(orch):
 def test_a_401_signs_out(orch):
     at = sign_in(start(), "alice")
     orch.claims_status = 401
-    at.run()
+    at = at.button(key="queue_refresh").click().run()
     assert at.title[0].value == "Sign in"
     assert "no longer valid" in texts(at)
+    for key in (ws.AUTH, "queue", "queue_status"):  # nothing of the session is left
+        assert key not in at.session_state
 
 
 def test_idle_and_expiry_sign_out(orch, now):
@@ -174,3 +194,79 @@ def test_api_text_is_shown_as_written():
     for ch in "[]()*:<>`#":
         assert ch not in out.replace("\\" + ch, "")  # every special character is escaped
     assert plain("a\\b") == "a\\\\b"
+
+
+# ------------------------------------------------------------ the queue (Step 3.2)
+
+
+def claims_calls(orch) -> list[dict]:
+    return [dict(r.url.params) for r in orch.calls if r.url.path == "/claims"]
+
+
+def table(at: AppTest):
+    return at.dataframe[0].value
+
+
+def test_the_queue_shows_submitted_claims_by_default(orch):
+    """Step 3.2 Done-when: the claims appear in the table."""
+    at = sign_in(start(), "alice")
+    assert claims_calls(orch) == [{"status": "SUBMITTED", "limit": "200"}]
+    df = table(at)
+    assert list(df.columns) == ["Claim ID", "Member", "CPT", "Billed", "Service date", "Received", "Status", "Flags"]
+    assert list(df["Claim ID"]) == ["CLM-2026-1001", "CLM-2026-1002", "CLM-2026-1003"]  # oldest received first
+    first = df.iloc[0].to_dict()
+    assert (first["Member"], first["Billed"], first["Status"]) == ("MBR-…3d4e5f", 250.5, "Submitted")
+    assert list(df["Flags"]) == ["", "Notes flagged", "Senior review"]
+    assert "MBR-0a1b2c3d4e5f" not in df.to_string()  # never the full member token
+
+
+def test_the_status_filter_asks_the_api(orch):
+    at = sign_in(start(), "alice")
+    at = at.button_group(key="queue_status").set_value("All").run()
+    assert len(table(at)) == 4 and claims_calls(orch)[-1] == {"limit": "200"}
+    at = at.button_group(key="queue_status").set_value("Paid").run()
+    assert list(table(at)["Claim ID"]) == ["CLM-2026-0990"] and claims_calls(orch)[-1]["status"] == "PAID"
+    at = at.button_group(key="queue_status").set_value("Pended").run()
+    assert "No claims with this status." in texts(at) and len(at.dataframe) == 0
+
+
+def test_the_queue_is_reused_until_refresh_or_a_minute(orch, now):
+    at = sign_in(start(), "alice")
+    at.run()
+    now["v"] += 30
+    at.run()
+    assert len(claims_calls(orch)) == 1  # reruns don't fetch (and audit) the queue again
+    at = at.button(key="queue_refresh").click().run()
+    assert len(claims_calls(orch)) == 2
+    now["v"] += 60
+    at.run()
+    assert len(claims_calls(orch)) == 3
+
+
+def test_queue_errors(orch):
+    at = sign_in(start(), "alice")
+    orch.claims_status = 403
+    at = at.button(key="queue_refresh").click().run()
+    assert at.error[0].value == plain("requires one of: adjuster") and at.title[0].value == "Claims"
+    orch.claims_status, orch.down = 200, True
+    at = at.button(key="queue_refresh").click().run()
+    assert "not reachable" in at.error[0].value
+    assert at.button(key="queue_refresh")  # still there to try again
+    orch.down = False
+    at = at.button(key="queue_refresh").click().run()
+    assert len(table(at)) == 3 and not at.error
+
+
+def test_a_full_page_says_to_narrow_the_filter(orch):
+    orch.claims = [claim(f"CLM-2026-{1000 + i}", "SUBMITTED", "2026-03-01", 10.0, "MBR-0a1b2c3d4e5f")
+                   for i in range(200)]
+    at = sign_in(start(), "alice")
+    assert "Only the first 200 are shown" in texts(at)
+
+
+def test_sign_out_leaves_no_claims_in_the_session(orch):
+    at = sign_in(start(), "alice")
+    assert "queue" in at.session_state
+    at = at.button(key="sign_out").click().run()
+    assert "queue" not in at.session_state and ws.AUTH not in at.session_state
+    assert at.title[0].value == "Sign in"

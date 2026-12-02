@@ -337,7 +337,7 @@ def create_app(
     @app.get("/claims", tags=["claims"])
     def list_claims(
         request: Request,
-        claim_status: Literal["SUBMITTED", "PENDED", "APPROVED", "DENIED"] | None = Query(None, alias="status"),
+        claim_status: Literal["SUBMITTED", "PENDED", "APPROVED", "DENIED", "PAID"] | None = Query(None, alias="status"),
         limit: int = Query(100, ge=1, le=500),
         p: Principal = Depends(require("claims:read")),
     ) -> list[dict[str, Any]]:

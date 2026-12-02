@@ -221,6 +221,16 @@ def test_queue_comes_from_claims_api(api):
     assert api.svc.audit.entries(event="claims_read")[-1]["actor"] == "carol"  # claims-api saw the real person
 
 
+def test_queue_filters_every_claims_api_status(api):
+    """Every status claims-api knows can be filtered on, PAID included (the seed's prior claims)."""
+    h = login(api.c, "carol")
+    for s in ("SUBMITTED", "PENDED", "APPROVED", "DENIED", "PAID"):
+        r = api.c.get(f"/claims?status={s}", headers=h)
+        assert r.status_code == 200 and all(c["status"] == s for c in r.json())
+    assert len(api.c.get("/claims?status=PAID", headers=h).json()) > 0
+    assert api.c.get("/claims?status=BOGUS", headers=h).status_code == 422
+
+
 def test_adjusters_see_member_contact_others_see_tokens(api):
     r = api.c.get("/claims/CLM-2026-1012", headers=login(api.c, "alice"))
     body = r.json()

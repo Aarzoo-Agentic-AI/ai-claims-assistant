@@ -8,6 +8,8 @@ Automatic sign-out (HIPAA §164.312(a)(2)(iii)), checked on every rerun and by a
 - `expired`: the token's lifetime (30 minutes) is over
 - `idle`: no interaction for 15 minutes (the timer's own checks don't count)
 - `unauthorized`: the API answered 401
+
+Signing out, for any reason, clears all of the session's data, not just the token.
 """
 
 from __future__ import annotations
@@ -71,8 +73,12 @@ def sign_in(state: State, username: str) -> Session:
 
 
 def sign_out(state: State, reason: str = "signed_out") -> None:
-    if state.pop(AUTH, None) is not None:
-        state[LOGOUT] = reason
+    """Ends the session and clears everything it held (claims, filters, reviews), keeping only the reason."""
+    if current(state) is None:
+        return
+    for key in list(state.keys()):
+        del state[key]
+    state[LOGOUT] = reason
 
 
 def enforce(state: State, *, activity: bool) -> Session | None:
