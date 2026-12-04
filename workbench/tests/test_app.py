@@ -1,4 +1,4 @@
-"""The Streamlit app, run headless with AppTest against a fake orchestrator (Steps 3.1–3.4)."""
+"""The Streamlit app, run headless with AppTest against a fake orchestrator (Steps 3.1–3.5)."""
 
 import json
 from pathlib import Path
@@ -63,6 +63,41 @@ CONTACT = {"member_token": "MBR-0a1b2c3d4e5f", "first_name": "Dana", "last_name"
            "phone": "555-0100", "email": "dana@example.test"}
 
 
+HASH = "ab" * 32
+TRAIL = {
+    "entries": [
+        {"seq": 3, "ts": "2026-12-02T22:10:01+00:00", "service": "claims-api", "event": "claims_read",
+         "actor": "alice", "roles": ["adjuster"], "claim_id": "CLM-2026-1001", "route": "get_claim", "hash": HASH},
+        {"seq": 5, "ts": "2026-12-02T22:11:30+00:00", "service": "orchestrator", "event": "agent_analysis",
+         "actor": "alice", "roles": ["adjuster"], "claim_id": "CLM-2026-1001", "recommendation": "DENY",
+         "confidence": 0.86, "origin": "agent", "run_status": "completed", "model": "scripted",
+         "tools_called": ["getClaim", "searchPolicy", "generateRecommendation"], "search_ids": ["S-1"],
+         "rules_applied": [], "tool_failures": [], "hash": HASH},
+        {"seq": 7, "ts": "2026-12-02T22:14:05+00:00", "service": "claims-api", "event": "claim_status_change",
+         "actor": "alice", "roles": ["adjuster"], "claim_id": "CLM-2026-1001", "decision": "DENIED",
+         "outcome": "changed", "from_status": "SUBMITTED", "to_status": "DENIED", "hash": HASH},
+        {"seq": 8, "ts": "2026-12-02T22:14:05+00:00", "service": "orchestrator", "event": "human_decision",
+         "actor": "alice", "roles": ["adjuster"], "claim_id": "CLM-2026-1001", "decision": "DENY",
+         "outcome": "changed", "from_status": "SUBMITTED", "status": "DENIED", "agrees_with_agent": True,
+         "agent_recommendation": "DENY", "reason_pii_redacted": "PHONE=1", "hash": HASH},
+        {"seq": 9, "ts": "2026-12-02T22:20:00+00:00", "service": "orchestrator", "event": "audit_read",
+         "actor": "ada", "roles": ["auditor"], "claim_id": "CLM-2026-1001", "hash": HASH},
+    ],
+    "related": [
+        {"seq": 4, "ts": "2026-12-02T22:11:10+00:00", "service": "policy-rag", "event": "policy_search",
+         "actor": "orchestrator-agent", "roles": ["claims_agent"], "search_id": "S-1", "on_behalf_of": "alice",
+         "returned": ["A::1::0", "B::2::0"], "blocked": [], "link": "search", "hash": HASH},
+        {"seq": 6, "ts": "2026-12-02T22:12:00+00:00", "service": "customer-api", "event": "member_pii_access",
+         "actor": "alice", "roles": ["adjuster"], "member_token": "MBR-0a1b2c3d4e5f", "purpose": "member_contact",
+         "outcome": "granted", "fields": ["first_name", "last_name", "dob", "address", "phone", "email"],
+         "link": "member", "hash": HASH},
+    ],
+    "related_complete": True,
+    "chain": {"ok": True, "rows": 120, "head_seq": 120, "head_hash": "3f9a" + "0" * 56 + "c21e",
+              "first_bad_seq": None, "problem": None},
+}
+
+
 def waiting(cid: str, base: dict, review: dict) -> dict:
     """A review paused for a decision, as GET /agent/{thread_id} returns it."""
     high = base.get("high_dollar")
@@ -90,6 +125,8 @@ class Orchestrator:
                                           {"tool": "generateRecommendation", "outcome": "ok"}]}
         self.run_status = 202
         self.resume_status = 200  # or a refusal: 403, 409, 422, 503, 401
+        self.trail = json.loads(json.dumps(TRAIL))  # GET /audit, for every claim
+        self.audit_status = 200
         self.decisions: list[dict] = []  # bodies sent to /resume
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
@@ -140,6 +177,10 @@ class Orchestrator:
                     r = waiting(cid, self.claim(cid), {**r, **self.finish})
                 self.reviews[cid] = r
             return httpx.Response(200, json=r)
+        if path == "/audit":
+            if role != "auditor" or self.audit_status == 403:
+                return httpx.Response(403, json={"detail": "requires one of: auditor"})
+            return httpx.Response(200, json={**self.trail, "claim_id": req.url.params["claim_id"]})
         if parts[0] == "agent" and parts[2:] == ["resume"]:
             return self.resume(parts[1], role, req)
         return httpx.Response(404, json={"detail": "Not Found"})
@@ -672,4 +713,113 @@ def test_a_401_on_deciding_signs_out(orch):
     at = fill(at).button(key="decide").click().run()
     assert at.title[0].value == "Sign in" and "no longer valid" in texts(at)
     for key in ("selected_claim", "claim", "review", "decision_reason", "review_notice"):
+        assert key not in at.session_state
+
+
+# ------------------------------------------------------------ the audit page (Step 3.5)
+
+
+def audit_page(orch, user: str = "ada", claim_id: str | None = "CLM-2026-1001") -> AppTest:
+    at = sign_in(start(), user)
+    at.switch_page("views/audit.py").run()
+    if claim_id:
+        at = at.selectbox(key="audit_claim_pick").set_value(claim_id).run()
+    return at
+
+
+def audit_calls(orch) -> list[dict]:
+    return [dict(r.url.params) for r in orch.calls if r.url.path == "/audit"]
+
+
+def test_the_auditor_sees_the_chain_and_the_full_trail(orch):
+    """Step 3.5 Done-when (UI side): the auditor sees the full trail and the chain check."""
+    at = audit_page(orch, claim_id=None)
+    assert "Choose a claim to see its trail." in texts(at) and audit_calls(orch) == []  # nothing read yet
+    assert at.selectbox(key="audit_claim_pick").options == ["CLM-2026-1003", "CLM-2026-1002", "CLM-2026-1001",
+                                                            "CLM-2026-0990"]
+    at = at.selectbox(key="audit_claim_pick").set_value("CLM-2026-1001").run()
+    assert not at.exception
+    assert audit_calls(orch) == [{"claim_id": "CLM-2026-1001"}]
+    assert at.success[0].value == plain("Chain verified: 120 rows in the whole log (every claim), head #120 · "
+                                        "3f9a…c21e.")
+    df = table(at)
+    assert list(df["#"]) == [3, 4, 5, 6, 7, 8, 9]  # the claim's rows and its related rows, in chain order
+    assert list(df["Event"]) == ["Claim read", "Policy search (related: policy search)", "AI analysis",
+                                 "Member contact viewed (related: the member's contact)", "Status change",
+                                 "Human decision", "Audit trail read"]
+    by_event = dict(zip(df["Event"], df["Summary"]))
+    assert by_event["AI analysis"] == "DENY · confidence 0.86 · 3 tools · model scripted"
+    assert by_event["Status change"] == "SUBMITTED → DENIED"
+    assert by_event["Human decision"] == "DENY · SUBMITTED → DENIED · agrees with the AI"
+    assert by_event["Audit trail read"] == "read this trail"
+    assert list(df["Time (UTC)"])[0] == "2026-12-02 22:10:01" and list(df["Role"])[0] == "Adjuster"
+    assert "MBR-0a1b2c3d4e5f" not in df.to_string()  # the table shows no member token either
+
+
+def test_filters_and_row_details(orch):
+    at = audit_page(orch)
+    at = at.toggle(key="audit_hide_reads").set_value(True).run()
+    assert "Claim read" not in list(table(at)["Event"]) and len(table(at)) == 6
+    at = at.multiselect(key="audit_events").set_value(["Human decision", "Status change"]).run()
+    assert list(table(at)["#"]) == [7, 8]
+    at.session_state["audit_table"] = {"selection": {"rows": [1], "columns": [], "cells": []}}
+    at = at.run()
+    detail = json.loads(at.json[0].value)
+    assert (detail["seq"], detail["event"], detail["agrees_with_agent"]) == (8, "human_decision", True)
+    assert plain(f"hash {HASH}") in texts(at)
+    assert len(audit_calls(orch)) == 1  # filtering and selecting never read (and audit) the trail again
+
+
+def test_the_trail_is_read_again_only_on_refresh_or_another_claim(orch):
+    at = audit_page(orch)
+    at.run()
+    assert len(audit_calls(orch)) == 1
+    at = at.button(key="audit_refresh").click().run()
+    assert len(audit_calls(orch)) == 2
+    at = at.selectbox(key="audit_claim_pick").set_value("CLM-2026-1002").run()
+    assert audit_calls(orch)[-1] == {"claim_id": "CLM-2026-1002"}
+    assert sum(1 for r in orch.calls if r.url.path == "/claims") == 2  # the queue, then the picker once
+
+
+def test_a_broken_chain_is_shown_first(orch):
+    orch.trail["chain"] = {"ok": False, "rows": 120, "head_seq": 120, "head_hash": HASH, "first_bad_seq": 57,
+                           "problem": "does not follow the previous row"}
+    orch.trail["related_complete"] = False
+    at = audit_page(orch)
+    assert at.error[0].value.startswith(plain("Chain broken at row 57: does not follow the previous row."))
+    assert not at.success
+    assert "member could not be looked up" in texts(at)
+
+
+def test_view_audit_trail_from_the_claim_review_page(orch):
+    at = open_claim(sign_in(start(), "ada"))
+    at = at.button(key="view_audit").click().run()
+    assert at.title[0].value == "Audit" and not at.exception
+    assert at.selectbox(key="audit_claim_pick").value == "CLM-2026-1001"
+    assert audit_calls(orch) == [{"claim_id": "CLM-2026-1001"}] and len(table(at)) == 7
+    assert not [w for w in at.warning if "Session State" in str(w.value)]
+
+    alice = open_claim(sign_in(start(), "alice"))
+    assert not [b for b in alice.button if b.key == "view_audit"]  # auditors only
+
+
+def test_an_adjuster_cannot_read_the_trail(orch):
+    """Step 3.5 Done-when: an adjuster gets a 403. The page isn't listed for alice, and the API refuses."""
+    alice = sign_in(start(), "alice")
+    with pytest.raises(ValueError, match="Known pages"):
+        alice.switch_page("views/audit.py")
+    from workbench.api import Api, ApiError
+
+    with pytest.raises(ApiError) as e:
+        Api(token=lambda: TOKENS["alice"], on_unauthorized=lambda: None).audit_trail("CLM-2026-1001")
+    assert e.value.status == 403
+    orch.audit_status = 403  # e.g. ada's role was withdrawn while she was signed in
+    at = audit_page(orch)
+    assert "Only auditors can read the audit trail." in [x.value for x in at.error]
+
+
+def test_sign_out_clears_the_trail(orch):
+    at = audit_page(orch)
+    at = at.button(key="sign_out").click().run()
+    for key in ("audit_trail", "audit_claims", "audit_claim_pick"):
         assert key not in at.session_state

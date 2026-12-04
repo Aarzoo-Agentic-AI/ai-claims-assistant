@@ -281,6 +281,35 @@ def test_login_run_resume_audit(api):
     assert body["chain"]["ok"] and body["chain"]["rows"] >= len(body["entries"])
 
 
+def test_the_audit_trail_includes_the_claims_searches_and_member_contact_views(api):
+    """Step 3.5: rows without the claim ID that still belong to its trail, and nothing of anyone else's."""
+    tid, alice = run(api, "CLM-2026-1012", deny_1012(api.svc.clients))
+    wait(api.c, tid, alice)
+    member = api.c.get("/claims/CLM-2026-1012", headers=alice).json()["member_token"]
+    other = api.c.get("/claims/CLM-2026-1001", headers=alice).json()["member_token"]
+    assert member != other
+    audit = api.svc.audit
+    analysis = next(e for e in audit.entries(claim_id="CLM-2026-1012") if e["event"] == "agent_analysis")
+    mine = analysis["search_ids"][0]
+    # As policy-rag and customer-api write them to the shared chain (their test instances log elsewhere):
+    audit.record("policy_search", actor="orchestrator-agent", search_id=mine, on_behalf_of="alice")
+    audit.record("policy_search", actor="orchestrator-agent", search_id=str(uuid.uuid4()), on_behalf_of="bob")
+    audit.record("member_pii_access", actor="alice", roles=["adjuster"], member_token=member, outcome="granted")
+    audit.record("member_pii_access", actor="bob", roles=["adjuster"], member_token=other, outcome="granted")
+
+    body = api.c.get("/audit?claim_id=CLM-2026-1012", headers=login(api.c, "ada")).json()
+    related = [(e["link"], e["event"], e.get("search_id") or e.get("member_token")) for e in body["related"]]
+    assert related == [("search", "policy_search", mine), ("member", "member_pii_access", member)]
+    assert body["related_complete"] is True
+    assert all(e.get("claim_id") is None for e in body["related"])
+    reads = [e for e in body["entries"] if e["event"] == "claims_read" and e["actor"] == "ada"]
+    assert reads  # looking up the member is a claim read by the auditor, and audited
+
+    nothing = api.c.get("/audit?claim_id=CLM-2026-1999", headers=login(api.c, "ada")).json()
+    assert (nothing["entries"][0]["event"], nothing["related"], nothing["related_complete"]) == ("audit_read", [], True)
+    assert api.c.get("/audit?claim_id=CLM-2026-1012", headers=alice).status_code == 403
+
+
 def test_a_paused_review_shows_its_evidence(api):
     """Step 3.3: the reviewer sees what the agent saw: each retrieved passage once, and each tool call."""
     tid, alice = run(api, "CLM-2026-1012", deny_1012(api.svc.clients))

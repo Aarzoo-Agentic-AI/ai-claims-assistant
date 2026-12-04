@@ -114,6 +114,10 @@ class Api:
     def get_review(self, thread_id: str) -> dict:
         return self._call("GET", f"/agent/{thread_id}")
 
+    def audit_trail(self, claim_id: str) -> dict:
+        """Auditor only (Step 3.5): {claim_id, entries, related, related_complete, chain}. Reading it is audited."""
+        return self._call("GET", "/audit", params={"claim_id": claim_id})
+
     def decide(self, thread_id: str, action: str, reason: str) -> dict:
         """The human decision (Step 3.4). Only {action, reason}: the reviewer is this token's subject."""
         return self._call("POST", f"/agent/{thread_id}/resume", json={"action": action, "reason": reason})

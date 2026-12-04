@@ -10,7 +10,7 @@
     GET  /agent/{thread_id}           queued | running | awaiting_decision | decided | failed (+ evidence)
     GET  /claims/{claim_id}/review    the claim's latest review, also after a restart
     POST /agent/{thread_id}/resume    the human decision {action, reason} (the only way a claim changes)
-    GET  /audit?claim_id=             auditor only: the claim's audit trail and the chain check
+    GET  /audit?claim_id=             auditor only: the claim's audit trail, related rows, the chain check
 
 - Every route but login and health needs a bearer token; who may call what is
   one table, guardrails.rbac. The services check roles again themselves.
@@ -172,6 +172,10 @@ class ChainOut(_Strict):
 class AuditOut(_Strict):
     claim_id: str
     entries: list[dict[str, Any]]
+    # Rows without this claim ID that belong to its trail (Step 3.5), each with `link`:
+    # "search" (a policy search the claim's analyses made) or "member" (the member's contact details viewed).
+    related: list[dict[str, Any]] = []
+    related_complete: bool = True  # False when the claim's member could not be looked up
     chain: ChainOut
 
 
@@ -461,15 +465,24 @@ def create_app(
         claim_id: str = Query(pattern=CLAIM_ID_PATTERN),
         p: Principal = Depends(require("audit:read")),
     ) -> AuditOut:
-        """The claim's audit trail, oldest first, and a check of the whole hash chain. Reading it is audited."""
+        """The claim's audit trail, oldest first, and a check of the whole hash chain. Reading it is audited.
+
+        `related`: rows that carry no claim ID but belong to the trail: the policy searches its analyses
+        made (by `search_ids`) and every view of its member's contact details (by member token; customer-api
+        doesn't know which claim the viewer had open). The member is looked up with your token, which
+        claims-api audits as a claim read."""
         st = request.app.state
         audit_or_503(request, "audit_read", actor=p.subject, roles=sorted(p.roles), claim_id=claim_id)
+        code, claim = st.clients.as_user("claims", "GET", f"/claims/{claim_id}", token=token_of(request))
+        member = claim.get("member_token") if code == 200 and isinstance(claim, dict) else None
         try:
             entries = st.audit.entries(claim_id=claim_id)
+            related = _related(st.audit, entries, member)
             r = st.audit.verify_chain()
         except AuditError:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "audit unavailable")
-        return AuditOut(claim_id=claim_id, entries=entries, chain=ChainOut(
+        return AuditOut(claim_id=claim_id, entries=entries, related=related,
+                        related_complete=code in (200, 404), chain=ChainOut(
             ok=r.ok, rows=r.rows, head_seq=r.head_seq, head_hash=r.head_hash,
             first_bad_seq=r.first_bad_seq, problem=r.problem))
 
@@ -488,6 +501,20 @@ _REFUSAL_STATUS = {
     "invalid_request": status.HTTP_422_UNPROCESSABLE_CONTENT,
     "service_unavailable": status.HTTP_503_SERVICE_UNAVAILABLE,
 }
+
+
+def _related(audit: AuditLog, entries: list[dict[str, Any]], member_token: str | None) -> list[dict[str, Any]]:
+    """Policy searches made by the claim's analyses, and views of its member's contact details, oldest first."""
+    searches = {s for e in entries if e.get("event") == "agent_analysis" for s in e.get("search_ids") or []}
+    out = []
+    for e in audit.entries():
+        if e.get("claim_id"):
+            continue  # rows with a claim ID are in `entries` (this claim) or belong to another claim
+        if e["event"] == "policy_search" and e.get("search_id") in searches:
+            out.append({**e, "link": "search"})
+        elif e["event"] == "member_pii_access" and member_token and e.get("member_token") == member_token:
+            out.append({**e, "link": "member"})
+    return out
 
 
 def _evidence(searches: list[dict[str, Any]] | None) -> list[dict[str, Any]]:

@@ -9,6 +9,7 @@ import time
 
 import streamlit as st
 
+from workbench import audit as au
 from workbench import review as rv
 from workbench import session as ws
 from workbench.api import ApiError
@@ -23,9 +24,13 @@ if not claim_id:
     st.info("Pick a claim on the Claims page, then press **Open claim**.", icon=":material/arrow_back:")
     st.stop()
 
-nav, refresh_col = st.columns([5, 1], vertical_alignment="bottom")
+nav, audit_col, refresh_col = st.columns([4, 1, 1], vertical_alignment="bottom")
 if nav.button("Back to the queue", icon=":material/arrow_back:", key="back_to_queue"):
     st.switch_page("views/claims.py")
+if can(ws.current(state).role, "audit:read") and audit_col.button(
+        "View audit trail", icon=":material/policy:", key="view_audit", width="stretch"):
+    state[au.PICK] = claim_id  # the Audit page's claim picker
+    st.switch_page("views/audit.py")
 refresh = refresh_col.button("Refresh", icon=":material/refresh:", key="review_refresh", width="stretch")
 
 try:

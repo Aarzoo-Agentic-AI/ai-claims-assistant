@@ -247,7 +247,7 @@ Needs `JWT_SECRET`, `AUDIT_KEY` and (for login) `DEV_LOGIN=true` in `.env`, and 
 | `GET /agent/{thread_id}` | reviewer roles, auditor | `queued` / `running` / `awaiting_decision` (+ recommendation, `review`) / `decided` (+ `decision`) / `failed` (+ `error` code); finished reviews also carry `evidence` (each policy passage the agent retrieved, once) and `tool_log` (tool and outcome) |
 | `GET /claims/{id}/review` | reviewer roles, auditor | the claim's latest review (same shape), from this process's jobs, else the saved checkpoints (`claim_id` is in each checkpoint's metadata), so it is found after a restart; 404 if none |
 | `POST /agent/{thread_id}/resume` `{action, reason}` | adjuster, senior | the decision, with your token; 403/409 keep claims-api's reason and the review keeps waiting |
-| `GET /audit?claim_id=` | auditor | the claim's audit rows and the chain check; the read is audited |
+| `GET /audit?claim_id=` | auditor | the claim's audit rows, `related` rows without the claim ID (the policy searches its analyses made, views of its member's contact details; Step 3.5) and the chain check; the read is audited, and so is the claim read used to find the member |
 
 **In Swagger:** `POST /auth/login` with `{"username": "alice"}` → copy `access_token` → **Authorize** → `POST /agent/run/CLM-2026-1012` → `GET /agent/{thread_id}` until `awaiting_decision` → `POST /agent/{thread_id}/resume` `{"action": "DENY", "reason": "No PA on file."}` → log in as `ada`, Authorize again → `GET /audit?claim_id=CLM-2026-1012`.
 

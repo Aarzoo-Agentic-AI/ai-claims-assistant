@@ -10,11 +10,12 @@ The adjuster UI, built with Streamlit, on port 8501. It talks only to the orches
 | `workbench/roles.py` | ✅ 3.1 | role labels and what each role may do; page visibility from `guardrails.rbac` |
 | `workbench/ui.py` | ✅ 3.1 | `plain()` (API and claim text shown as written), error display |
 | `workbench/queue.py` | ✅ 3.2 | the queue's rules: masked member, flags, order, reuse within the session |
+| `workbench/audit.py` | ✅ 3.5 | the audit page's rules: trail kept in the session, chain banner, row summaries, filters |
 | `workbench/review.py` | ✅ 3.3–3.4 | the review page's rules: open claim, review kept in the session, polling, labels; who may decide, agree/override, form checks, refusal messages |
 | `views/login.py` | ✅ 3.1 | sign in as a demo user |
 | `views/claims.py` | ✅ 3.2 | the work queue: table, status filter, Open claim (3.3) |
-| `views/review.py` | ✅ 3.3–3.4 | claim details, evidence, AI recommendation; Analyze; the decision form |
-| `views/audit.py` | 3.1 placeholder → 3.5 | the audit trail (auditor only) |
+| `views/review.py` | ✅ 3.3–3.5 | claim details, evidence, AI recommendation; Analyze; the decision form; View audit trail (auditors) |
+| `views/audit.py` | ✅ 3.5 | the audit trail (auditor only): chain check, timeline, row details |
 | `.streamlit/config.toml` | ✅ 3.1 | server settings (see below) |
 
 ## Run
@@ -28,7 +29,7 @@ uv run streamlit run workbench/app.py      # http://localhost:8501
 It needs the orchestrator API (`uv run uvicorn orchestrator.main:app --port 8000`) with `DEV_LOGIN=true`, and the three services behind it (see the root README). If the orchestrator is not on `http://localhost:8000`, set `ORCHESTRATOR_URL` in the shell before starting. The workbench reads no other setting and **holds no secrets**: no `JWT_SECRET`, `AUDIT_KEY` or LLM key.
 
 ```powershell
-uv run pytest workbench          # 63 tests, headless (Streamlit's AppTest), no API needed
+uv run pytest workbench          # 75 tests, headless (Streamlit's AppTest), no API needed
 ```
 
 ## Sign-in and the session
@@ -68,6 +69,17 @@ Below the recommendation, while the review waits for a decision. **Your decision
 - **Refusals leave the claim unchanged:** 403 shows the API's reason and keeps the form filled in; 409 (someone else decided first) reloads the page and shows their decision; 422 and 503 say nothing was decided; 401 signs you out. A refused attempt shows as "Last decision attempt refused" to the next reviewer.
 - **Double submit:** after a decision the page reads the review again, so a second click finds it decided and sends nothing; the orchestrator refuses a second decision anyway (409). Streamlit can't grey out a button while a click is being handled.
 
+## The audit page (auditors only)
+
+Pick a claim (a searchable list), or press **View audit trail** on a claim's review page.
+
+- **The chain check comes first.** Green: "Chain verified: 412 rows in the whole log (every claim), head #412 · 3f9a…c21e". Red: "Chain broken at row 57: …. Don't rely on this trail; report it." The check covers the whole log, which every service writes to.
+- **Timeline**, oldest first: time (UTC), service, event in plain words, who, role, outcome and a one-line summary ("DENY · SUBMITTED → DENIED · agrees with the AI", "DENY refused: forbidden (high-dollar claim: …)"). Select a row to see all its fields and its hash.
+- **Related rows** carry no claim ID but belong to the trail: the policy searches the claim's AI analyses made, and every view of the member's contact details (customer-api doesn't know which claim was open, so these come from any claim of that member). To find the member, the orchestrator reads the claim with your token, which claims-api records as a claim read.
+- **Filters:** by event, and **Hide claim reads** (opening a claim writes several).
+- **Reading a trail is audited**, so it's read once and kept in your session; **Refresh** or another claim reads it again. Your own read shows up in the trail.
+- Other roles don't see the page, and the API refuses them (403).
+
 ## Safety rules for pages
 
 - **Never cache API data** with `st.cache_data` or `st.cache_resource`. Streamlit's caches are shared by every user of the server, and these responses are PHI scoped to one person's role.
@@ -94,4 +106,5 @@ Streamlit reads this file from the app's folder, wherever you start it.
 | Transport and headers | `http://localhost:8501` | A reverse proxy with TLS and HSTS, CSP, `frame-ancestors 'none'`, `nosniff`, `Referrer-Policy: no-referrer`; WebSockets over TLS |
 | Session | 30-minute token, 15-minute idle | IdP session policy, re-authentication for decisions, central session revocation |
 | Decisions | Reason and a confirmation checkbox | Step-up authentication (re-enter credentials or MFA) before a decision; a second reviewer for overrides above a set amount |
+| Audit | SQLite log, chain checked on each read | Chain head anchored outside the database (write-once storage) and compared on the page; search by user and date; audited exports; 6-year retention (HIPAA §164.316) |
 | Scale | One server process | Sticky sessions (Streamlit sessions live in one process), or a front end that keeps no session state |
