@@ -4,7 +4,7 @@ A human-in-the-loop AI agent that helps adjusters review healthcare claims. It g
 
 - **Timebox:** 2–3 days, local only
 - **Data:** synthetic only, never real PHI
-- **Status:** Day 1 done (Steps 1.1–1.7, checkpoint passed). Day 2 done (Steps 2.1–2.8; the checkpoint flow verified with a scripted LLM, then live on Groq through the workbench on 2026-12-03). Day 3: Steps 3.1–3.5 done (UI moved from Next.js to Streamlit); Step 3.6 built and checked with a scripted baseline, the Groq run and the LangSmith upload still to do. Next: Step 3.7 (docs and demo)
+- **Status:** Day 1 done (Steps 1.1–1.7, checkpoint passed). Day 2 done (Steps 2.1–2.8; the checkpoint flow verified with a scripted LLM, then live on Groq through the workbench on 2026-12-03). Day 3: Steps 3.1–3.5 done (UI moved from Next.js to Streamlit); Step 3.6 built and checked with a scripted baseline (Groq: 2 of 32 claims run so far; the full run and the LangSmith upload still to do); Step 3.7 done (README, docs, `scripts/dev.ps1`, demo script; recording the demo is yours to do)
 
 ---
 
@@ -484,16 +484,19 @@ UI changed from Next.js to **Streamlit** (one language and one toolchain with th
 - [x] `--scripted`: an approve-all stand-in model (`evals/scripted.py`, reacts to the tool results) for a dry run with no LLM, and for the tests
 - [x] Tests (23, no LLM, no network): evaluators and dataset; a sandboxed scripted run (the guards still escalate 1028 and flag 1029 and 1031; nothing about the member in the saved file); resume and `--rerun`; provider errors stop the run, are saved without the provider's text and are retried; the sandbox's own audit chain verifies; the PHI check and the recording guard; the report; the upload with a fake client and `evaluate()` (dataset created or updated, only saved claims scored, the write-only key's message, redaction). Full suite: 597 passed, 1 skipped
 - [x] Scripted baseline over all 32 claims with the real index (`scripted-approve-all-baseline-v1`, in `docs/results.md`): decision accuracy 53%, **15 unsafe approvals**, escalation recall 33%, citation valid 22%, PHI leaks 0. The code's guards alone escalate the injection and raise the high-dollar and PHI flags; the clinical claims (1026, 1027) are not caught without the model citing the medical policy. That is the floor the model has to beat
-- [ ] Run against Groq: the smoke set, then `--all` over a few days; optionally also OpenAI and Claude, compared with `report`
+- [ ] Run against Groq: the smoke set, then `--all` over a few days; optionally also OpenAI and Claude, compared with `report`. Started: CLM-2026-1001 and 1028 (both match the key, 0 unsafe approvals, 0 PHI leaks, ~22k tokens and ~131 s per review; 1028 escalated correctly but cited nothing)
 - [ ] `upload` the Groq experiment, with a LangSmith key that has dataset access
 - **Done when:** the experiment appears in LangSmith and the metrics are recorded in `docs/results.md`. Partly: the results page exists (baseline); the Groq run and the upload are yours to start (Groq quota, LangSmith key)
 
-#### Step 3.7 — Docs and demo (45 min)
-- [ ] `README.md`: what it is, the POC disclaimer, quick start, architecture diagram
-- [ ] `docs/compliance.md`: mapping of controls to HIPAA §164.312, NIST AI RMF and the OWASP LLM Top 10 (section 6)
-- [ ] `docs/model-card.md`: intended use, limits, eval results, known risks
-- [ ] Record a 3-minute demo: clean approve → injection claim escalated → override with a reason → audit trail
-- **Done when:** a teammate can run the POC from the README alone.
+#### Step 3.7 — Docs and demo (45 min) ✅
+- [x] `README.md` rewritten for a newcomer, top to bottom: what it is and what it does, the POC disclaimer, a Mermaid architecture diagram (marks the two services that leave the machine), then **Run it** in six steps (install, `.env` keys, build the data, start everything, try it in the workbench with 4 claims, tests), a documentation index and the layout. Everything that was there before is kept as **Reference** (evals, LLM/tools/agent from the command line, Swagger, tokens, service API tables, audit check, reset, troubleshooting), with the old 3b–3f numbering gone and new troubleshooting rows (`dev.ps1`, execution policy, unreachable orchestrator, Groq 429/413)
+- [x] `scripts/dev.ps1` (the risk-table item): checks `.env` without printing any value (the three keys, 32+ characters, `DEV_LOGIN=true`; the LLM key as a warning only), the local data and the five ports, and says what to run if anything is missing; then opens one titled window per process (no `--reload`), waits for each health check (90 s, policy-rag loads the model first) and prints the workbench URL. `-Stop` closes the windows and their processes (`taskkill /T`); the PIDs are kept in `data/local/dev-pids.txt` (gitignored). ASCII only, so Windows PowerShell 5.1 reads it
+- [x] `docs/architecture.md`: the component diagram and table, one review as a sequence diagram (analyze → tools → guards → draft → checks and rules → pause → the reviewer's own decision → audit), the graph's edges and limits, trust boundaries (what crosses each and its controls), where each guard sits, the data
+- [x] `docs/compliance.md`: by framework, each row with the status (✅ covered, ◐ partly, with what is missing, ⛔ out of scope), the code and the tests: HIPAA §164.312(a)–(e) with every implementation spec, the Privacy Rule's minimum necessary and the administrative items left for production; NIST AI RMF (Govern, Map, Measure, Manage) and five NIST AI 600-1 risks; all ten OWASP LLM Top 10 (2025) items; web and session controls; what production needs first. States plainly that the POC is not compliant or certified. All 84 tests it names exist (checked against the test files)
+- [x] `docs/model-card.md`: system, version (prompt v1 and its SHA-256), model; intended use, users, out-of-scope uses; how the guards limit the model; eval results against §1's targets (Groq 2 of 32 so far, marked as too few to measure accuracy, and the approve-all floor), how to update it after the full run; known limits and risks with mitigations and next steps (including missed citations, medical necessity, bias not tested, the <30 s target not met on the free tier); human oversight
+- [x] `docs/demo.md`: a 3-minute script (time, screen, action, words) for the four beats (1001 approve → 1028 injection escalated → 1012 override with a reason → audit trail as ada), a checklist before recording (reset, Groq quota, pre-analyze the three claims since a review takes 1–4 minutes), what to do if something goes wrong. `docs/README.md` indexes the docs
+- [ ] Record the demo: yours to do, following `docs/demo.md` (about 70k Groq tokens for the three reviews)
+- **Done when:** a teammate can run the POC from the README alone. ✅ Checked on a fresh copy (no `.env`, no `data/local`, no `.venv`): `dev.ps1` first refused and named what was missing; then the README's own commands for throwaway keys (not printed), `uv sync`, `prepare` (136 chunks), `index` (136 added), `seed_db` (output exactly as in the README), `dev.ps1` → all five health checks ok; through the orchestrator: 5 demo users, alice's queue of 32 submitted claims, 1028 with its injection flags, Analyze without an LLM key → `failed`/`llm_not_configured` (as the troubleshooting row says), ada's audit trail with the chain verified, alice refused the audit (403), the workbench page served; `verify_audit.py` → chain OK; `dev.ps1 -Stop` → no ports left listening. The copy was then deleted. Analyze itself was not run on Groq here (covered by the scripted tests and the live click-through on 2026-12-03)
 
 ---
 
@@ -550,7 +553,7 @@ UI changed from Next.js to **Streamlit** (one language and one toolchain with th
 | Hallucinated policy citations | Check citations against this run's search results; escalate on failure |
 | The 2–3 day timebox slips | Cut SSE streaming, Presidio, the audit page and the multi-provider eval first |
 | Raw identifiers leak into traces | Tokenize before the LLM; enable LangSmith masking |
-| Running five processes locally is fiddly | Add a `scripts/dev.ps1` that starts all services (optional) |
+| Running five processes locally is fiddly | Done: `scripts/dev.ps1` checks `.env` and the data, starts all five in their own windows, waits for the health checks; `-Stop` closes them |
 | PDF layout changes break heading/table detection | Font thresholds in `extract.py`; tests on the real PDFs; sha256 in the manifest forces a review of any changed PDF |
 | Groq free tier: 8,000 tokens per minute. A review takes 1.5 to 3.5 minutes (17k to 30k tokens), and any single request over 8,000 tokens (input + `max_tokens`) is refused (413) | Fine for the POC demo. Already done: repeated passages are sent once. A refused request ends in a system `ESCALATE`, never a guess. Evals (Step 3.6) save each claim and continue on later days (32 claims ≈ 4 free-tier days), or use a paid tier or another provider; if needed, lower `LLM_MAX_TOKENS` or trim tool output further |
 | Dense retrieval misses a needed section (rough check: 50% of answer-key citations in the top 5 for a one-line query) | Targeted queries per rule in the agent prompt; citation recall against the answer key in the evals (Step 3.6); add hybrid BM25 + vector or a reranker if recall is low |
@@ -570,7 +573,10 @@ uv run python scripts/seed_db.py           # SQLite for the mock APIs (needs TOK
 uv run python scripts/dev_token.py alice adjuster   # dev JWT for Swagger/curl (needs JWT_SECRET)
 uv run python scripts/member_tokens.py              # member ID -> MBR- token, for calling the APIs
 
-# separate terminals (each service has its own package name, so no `app` clashes)
+# all five at once, each in its own window (checks .env and the data first); -Stop closes them
+powershell -ExecutionPolicy Bypass -File scripts/dev.ps1
+
+# or in separate terminals (each service has its own package name, so no `app` clashes)
 uv run uvicorn claims_api.main:app   --port 8001 --reload
 uv run uvicorn customer_api.main:app --port 8002 --reload
 uv run uvicorn policy_rag.main:app   --port 8003 --reload
