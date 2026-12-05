@@ -72,7 +72,7 @@ sequenceDiagram
         L-->>G: tool call (getClaim, getCustomer, getClaimHistory, searchPolicy)
         G->>S: call with the agent's short-lived token, on behalf of alice
         S->>Au: read or search recorded
-        S-->>G: allow-listed fields; notes and passages wrapped as untrusted data
+        S-->>G: allow-listed fields, notes and passages wrapped as untrusted data
         G->>G: phi_guard_in: redact any PII left in the results
     end
     L-->>G: generateRecommendation (draft)
