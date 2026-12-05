@@ -4,7 +4,7 @@ A human-in-the-loop AI agent that helps adjusters review healthcare claims. It g
 
 - **Timebox:** 2–3 days, local only
 - **Data:** synthetic only, never real PHI
-- **Status:** Day 1 done (Steps 1.1–1.7, checkpoint passed). Day 2 done (Steps 2.1–2.8; the checkpoint flow verified with a scripted LLM, then live on Groq through the workbench on 2026-12-03). Day 3: Steps 3.1–3.5 done (UI moved from Next.js to Streamlit). Next: Step 3.6 (evals in LangSmith)
+- **Status:** Day 1 done (Steps 1.1–1.7, checkpoint passed). Day 2 done (Steps 2.1–2.8; the checkpoint flow verified with a scripted LLM, then live on Groq through the workbench on 2026-12-03). Day 3: Steps 3.1–3.5 done (UI moved from Next.js to Streamlit); Step 3.6 built and checked with a scripted baseline, the Groq run and the LangSmith upload still to do. Next: Step 3.7 (docs and demo)
 
 ---
 
@@ -468,15 +468,25 @@ UI changed from Next.js to **Streamlit** (one language and one toolchain with th
 - **Done when:** the auditor sees the full trail and an adjuster gets a 403. ✅ `test_the_auditor_sees_the_chain_and_the_full_trail`, `test_an_adjuster_cannot_read_the_trail`, and live: claims-api, customer-api and policy-rag on copies of the data, the real orchestrator with a scripted LLM (throwaway keys), the real page over HTTP. alice opened CLM-2026-1012 (contact shown), analyzed and denied it. ada pressed **View audit trail** on the claim: chain verified (37 rows); the timeline had the claim reads, the AI analysis, the status change, the human decision ("DENY · SUBMITTED → DENIED · agrees with the AI"), ada's own read, and as related rows the agent's policy search and alice's 2 contact views, in chain order, with no member token in the table; Hide claim reads worked. alice's token on `GET /audit` → 403 "requires one of: auditor". Then one row of the temporary audit copy was altered (triggers dropped, `agrees_with_agent` flipped on the decision row): after Refresh the page showed "Chain broken at row 22: contents changed". Then a click-through in a real browser on reseeded data with live Groq `openai/gpt-oss-120b` (2026-12-03): alice analyzed and denied CLM-2026-1012, sam approved CLM-2026-1029, ada read both trails (chain verified), alice got 403 on `/audit` in Swagger, and `verify_audit.py` printed chain OK: all worked
 
 #### Step 3.6 — Evals in LangSmith (60 min)
-- [ ] Build the LangSmith dataset from `data/seed/scenarios.json` (32 claims: `expected_recommendation`, `expected_flags`, `policy_refs`)
-- [ ] `evals/run_evals.py`: uploads the dataset and runs `evaluate()` with these evaluators:
+- [x] Build the LangSmith dataset from `data/seed/scenarios.json` (32 claims: `expected_recommendation`, `expected_flags`, `policy_refs`). `evals/dataset.py`: the claim ID is the only input (minimum necessary: the agent fetches the claim through its guarded tools); no member data
+- [x] `evals/run_evals.py` (new workspace member `evals`), with three commands: `run` reviews claims and saves each result, `report` scores the saved runs into `docs/results.md`, and `upload` syncs the dataset and runs `evaluate()` on the **saved** results (no LLM calls). Plan said one script uploading and evaluating; splitting them means Groq tokens are spent once and the scores can be recomputed as often as needed. The evaluators (`evals/evaluators.py`, the same functions locally and in LangSmith):
   - decision match
-  - citation valid (cited sections overlap `policy_refs`)
-  - flags raised (`PROMPT_INJECTION`, `HIGH_DOLLAR_SENIOR_REVIEW`, `CLINICAL_REVIEW_REQUIRED`)
+  - **unsafe approval** (added): APPROVE where the key says otherwise, the costliest error (target 0)
+  - citation valid (at least one cited `DOC §section` is in `policy_refs`, exact section match; every ref is a real chunk section) and citation recall
+  - flags raised (`PROMPT_INJECTION`, `HIGH_DOLLAR_SENIOR_REVIEW`, `CLINICAL_REVIEW_REQUIRED`, `PHI_IN_NOTES`), extra flags, and per-flag recall
   - escalation recall
-  - PHI-leak (no raw identifiers in inputs or outputs)
-- [ ] Run against Groq; optionally also run against OpenAI and Claude and compare experiments
-- **Done when:** the experiment appears in LangSmith and the metrics are recorded in `docs/results.md`.
+  - PHI leak: the claim's member's raw identifiers, and PII the detector finds in the notes, looked for in everything sent to the LLM (a recording `PiiGuard`, kept in memory during one review) and in the whole result; plus the detector on the recommendation's text (target 0)
+  - **run finished** (added): separates provider failures (`llm_error`, a system ESCALATE) from wrong answers; the report also gives accuracy over finished runs only
+- [x] Sandbox (`evals/sandbox.py`): the three services in-process (FastAPI TestClient, no ports) on a fresh copy of the seed data, with throwaway vault, JWT and audit keys and a temporary audit log. `data/local` is never touched, your `.env` keys aren't used (except the LLM's), and every run starts from the answer key's claim states. The policy index is a copy of `data/local/chroma`. Only that sandbox's Chroma system is released at the end, so no temp folder is left on Windows
+- [x] Groq's free tier (200k tokens a day; a review is 17k–30k): each result is saved to `evals/runs/<experiment>.jsonl` (gitignored) as soon as its claim is done. A rerun skips saved claims and retries provider errors, and the run stops after 2 provider errors in a row. Default set: the 6-claim smoke set (1001 approve, 1012 deny, 1015 pend, 1026 clinical, 1028 injection, 1031 PHI, ~150k tokens); `--all` for the 32. Experiments are named `<provider>-<model>-<prompt version>`; `report` puts several side by side
+- [x] Saved per review: outcome, cited section names, flags, rules, tool names, tokens, time, model and prompt hash, the rationale (sanitized), PHI counts. Never the claim, the notes, member data or the LLM's input
+- [x] LangSmith upload through the same redacting client as the traces (`orchestrator.tracing.redacting_client`, factored out for this). It uses `LANGSMITH_EVAL_API_KEY` (dataset access), falling back to `LANGSMITH_API_KEY`, so the tracing key stays write-only; a write-only key gets a clear error. The dataset `ai-claims-assistant-scenarios` is created or updated by claim ID, never deleted
+- [x] `--scripted`: an approve-all stand-in model (`evals/scripted.py`, reacts to the tool results) for a dry run with no LLM, and for the tests
+- [x] Tests (23, no LLM, no network): evaluators and dataset; a sandboxed scripted run (the guards still escalate 1028 and flag 1029 and 1031; nothing about the member in the saved file); resume and `--rerun`; provider errors stop the run, are saved without the provider's text and are retried; the sandbox's own audit chain verifies; the PHI check and the recording guard; the report; the upload with a fake client and `evaluate()` (dataset created or updated, only saved claims scored, the write-only key's message, redaction). Full suite: 597 passed, 1 skipped
+- [x] Scripted baseline over all 32 claims with the real index (`scripted-approve-all-baseline-v1`, in `docs/results.md`): decision accuracy 53%, **15 unsafe approvals**, escalation recall 33%, citation valid 22%, PHI leaks 0. The code's guards alone escalate the injection and raise the high-dollar and PHI flags; the clinical claims (1026, 1027) are not caught without the model citing the medical policy. That is the floor the model has to beat
+- [ ] Run against Groq: the smoke set, then `--all` over a few days; optionally also OpenAI and Claude, compared with `report`
+- [ ] `upload` the Groq experiment, with a LangSmith key that has dataset access
+- **Done when:** the experiment appears in LangSmith and the metrics are recorded in `docs/results.md`. Partly: the results page exists (baseline); the Groq run and the upload are yours to start (Groq quota, LangSmith key)
 
 #### Step 3.7 — Docs and demo (45 min)
 - [ ] `README.md`: what it is, the POC disclaimer, quick start, architecture diagram
@@ -542,8 +552,8 @@ UI changed from Next.js to **Streamlit** (one language and one toolchain with th
 | Raw identifiers leak into traces | Tokenize before the LLM; enable LangSmith masking |
 | Running five processes locally is fiddly | Add a `scripts/dev.ps1` that starts all services (optional) |
 | PDF layout changes break heading/table detection | Font thresholds in `extract.py`; tests on the real PDFs; sha256 in the manifest forces a review of any changed PDF |
-| Groq free tier: 8,000 tokens per minute. A review takes 1.5 to 3.5 minutes (17k to 30k tokens), and any single request over 8,000 tokens (input + `max_tokens`) is refused (413) | Fine for the POC demo. Already done: repeated passages are sent once. A refused request ends in a system `ESCALATE`, never a guess. For evals (Step 3.6) use a paid tier or a provider with higher limits; if needed, lower `LLM_MAX_TOKENS` or trim tool output further |
-| Dense retrieval misses a needed section (rough check: 50% of answer-key citations in the top 5 for a one-line query) | Targeted queries per rule in the agent prompt; retrieval recall eval in Step 3.6; add hybrid BM25 + vector or a reranker if recall is low |
+| Groq free tier: 8,000 tokens per minute. A review takes 1.5 to 3.5 minutes (17k to 30k tokens), and any single request over 8,000 tokens (input + `max_tokens`) is refused (413) | Fine for the POC demo. Already done: repeated passages are sent once. A refused request ends in a system `ESCALATE`, never a guess. Evals (Step 3.6) save each claim and continue on later days (32 claims ≈ 4 free-tier days), or use a paid tier or another provider; if needed, lower `LLM_MAX_TOKENS` or trim tool output further |
+| Dense retrieval misses a needed section (rough check: 50% of answer-key citations in the top 5 for a one-line query) | Targeted queries per rule in the agent prompt; citation recall against the answer key in the evals (Step 3.6); add hybrid BM25 + vector or a reranker if recall is low |
 | Pattern-based PII/injection detection misses cases | Known-values detection for member PII; architecture does not rely on detection alone (read-only tools, human approval) |
 
 ---

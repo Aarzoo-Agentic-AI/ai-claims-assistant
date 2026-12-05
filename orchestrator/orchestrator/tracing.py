@@ -102,15 +102,23 @@ def configure_tracing() -> TracingSettings:
         ls_utils.get_env_var.cache_clear()
         block_auto_tracing()
         if _settings.active:
-            _client = Client(
-                hide_inputs=redact,
-                hide_outputs=redact,
-                hide_metadata=redact,
-                # Last step before upload: redact the whole run, not only inputs/outputs.
-                process_buffered_run_ops=_redact_run_ops,
-                run_ops_buffer_size=1,
-            )
+            _client = redacting_client()
     return _settings
+
+
+def redacting_client(api_key: str | None = None) -> Client:
+    """A LangSmith client that redacts every run before upload. `api_key` None: $LANGSMITH_API_KEY.
+
+    Also used by the evals (Step 3.6), with a key that can create datasets."""
+    return Client(
+        api_key=api_key,
+        hide_inputs=redact,
+        hide_outputs=redact,
+        hide_metadata=redact,
+        # Last step before upload: redact the whole run, not only inputs/outputs.
+        process_buffered_run_ops=_redact_run_ops,
+        run_ops_buffer_size=1,
+    )
 
 
 def get_client() -> Client | None:

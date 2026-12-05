@@ -18,6 +18,9 @@ data/local/*
 *.db
 *.sqlite3
 
+# Eval runs (Step 3.6): the scored summary is docs/results.md
+evals/runs/
+
 # OS / editor
 .DS_Store
 Thumbs.db

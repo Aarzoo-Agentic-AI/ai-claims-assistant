@@ -6,6 +6,7 @@ requires-python = ">=3.11"
 dependencies = [
     "claims-api",
     "customer-api",
+    "evals",
     "guardrails",
     "orchestrator",
     "policy-rag",
@@ -23,6 +24,7 @@ dev = [
 
 [tool.uv.workspace]
 members = [
+    "evals",
     "services/claims-api",
     "services/customer-api",
     "services/policy-rag",
@@ -36,6 +38,7 @@ members = [
 [tool.uv.sources]
 claims-api = { workspace = true }
 customer-api = { workspace = true }
+evals = { workspace = true }
 guardrails = { workspace = true }
 orchestrator = { workspace = true }
 policy-rag = { workspace = true }
@@ -44,5 +47,5 @@ tokenization = { workspace = true }
 workbench = { workspace = true }
 
 [tool.pytest.ini_options]
-testpaths = ["shared", "services", "orchestrator", "workbench"]
+testpaths = ["shared", "services", "orchestrator", "workbench", "evals"]
 addopts = "--import-mode=importlib"

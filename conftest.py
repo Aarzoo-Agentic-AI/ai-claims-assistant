@@ -27,6 +27,7 @@ import requests  # noqa: E402
 
 import orchestrator  # noqa: E402,F401
 import workbench  # noqa: E402,F401  (same folder/package name as orchestrator: see 1.)
+import evals  # noqa: E402,F401  (same again)
 
 _blocked: list[str] = []
 _original_request = requests.Session.request

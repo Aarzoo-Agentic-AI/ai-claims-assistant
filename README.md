@@ -19,7 +19,7 @@ An AI agent that helps claims adjusters review healthcare claims. It gathers cla
 | `shared/tokenization` | Token vault for identifiers |
 | `shared/guardrails` | Prompt-injection filter, RBAC, audit |
 | `data` | Synthetic seed data; generated stores in `data/local` |
-| `evals` | Golden dataset and LangSmith evaluators |
+| `evals` | Evals: the answer key as a dataset, evaluators, a sandboxed runner, LangSmith upload (results in `docs/results.md`) |
 | `docs` | Architecture, compliance, model card |
 
 ## Quick start
@@ -97,6 +97,20 @@ uv run streamlit run workbench/app.py   # http://localhost:8501
 ```
 
 Sign in as a demo user. The workbench calls the orchestrator from its server, so your browser never holds the token. Refreshing the page signs you out; so do 30 minutes after sign-in and 15 minutes without activity. See [workbench/README.md](workbench/README.md).
+
+### 3f. Run the evals (Day 3)
+
+No servers needed: the evals start the three services in-process on a fresh copy of the seed data, with throwaway keys, so `data/local` is never touched. It needs the policy index (step 2).
+
+```powershell
+uv run python evals/run_evals.py run --scripted   # dry run: no LLM, no tokens (an approve-all baseline)
+uv run python evals/run_evals.py run              # 6-claim smoke set on the LLM in .env (~150k Groq tokens)
+uv run python evals/run_evals.py run --all        # all 32; on Groq's free tier, run it again on later days to continue
+uv run python evals/run_evals.py report           # score the saved runs -> docs/results.md (no LLM)
+uv run python evals/run_evals.py upload --experiment groq-openai-gpt-oss-120b-v1   # LangSmith (no LLM)
+```
+
+`upload` needs `LANGSMITH_EVAL_API_KEY`, a LangSmith key that can create datasets. Keep `LANGSMITH_API_KEY` write-only for tracing. See [evals/README.md](evals/README.md).
 
 ### 3b. Check the LLM (Day 2)
 
